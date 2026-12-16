@@ -1,0 +1,33 @@
+# vigild example config
+poll_interval_seconds: 5
+health_url: "http://localhost:8080/health"
+dry_run: true
+
+targets:
+  - name: app
+    kind: docker        # docker | systemd | nginx
+    container: vigild-demo-app
+  - name: web
+    kind: nginx
+    service: nginx
+    config_path: /etc/nginx/nginx.conf
+    backup_path: /etc/nginx/nginx.conf.vigild-backup
+
+nexus:
+  # Nexus Auto, open weights only. Fill from your Nexus setup.
+  endpoint: ""
+  model: "nexus-auto"
+  api_key_env: "FIREWORKS_API_KEY"
+
+executor:
+  require_approval: true
+  allowlist:
+    - "docker restart"
+    - "docker start"
+    - "systemctl restart nginx"
+    - "systemctl reload nginx"
+    - "nginx -t"
+    - "cp"
+
+report:
+  dir: "./incidents"

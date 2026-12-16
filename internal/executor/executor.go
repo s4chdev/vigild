@@ -1,0 +1,75 @@
+package executor
+
+import (
+	"bufio"
+	"fmt"
+	"os"
+	"os/exec"
+	"strings"
+
+	"github.com/s4chdev/vigild/internal/brain"
+	"github.com/s4chdev/vigild/internal/config"
+)
+
+type Result struct {
+	Command string
+	Output  string
+	Err     string
+	Skipped string
+}
+
+type Executor struct{ cfg *config.Config }
+
+func New(cfg *config.Config) *Executor { return &Executor{cfg: cfg} }
+
+// Execute runs allowlisted commands from the plan, after approval.
+// Anything not on the allowlist is blocked and explained.
+func (e *Executor) Execute(plan *brain.Plan) []Result {
+	var results []Result
+	for i, cmd := range plan.Commands {
+		if !e.allowed(cmd) {
+			results = append(results, Result{Command: cmd, Skipped: "blocked: not on allowlist"})
+			fmt.Printf("vigild: BLOCKED (not allowlisted): %s\n", cmd)
+			continue
+		}
+		if e.cfg.DryRun {
+			results = append(results, Result{Command: cmd, Skipped: "dry-run"})
+			fmt.Printf("vigild: dry-run, would run: %s\n", cmd)
+			continue
+		}
+		if e.cfg.RequireApproval && !approve(cmd, riskAt(plan, i)) {
+			results = append(results, Result{Command: cmd, Skipped: "not approved"})
+			continue
+		}
+		parts := strings.Fields(cmd)
+		out, err := exec.Command(parts[0], parts[1:]...).CombinedOutput()
+		r := Result{Command: cmd, Output: string(out)}
+		if err != nil {
+			r.Err = err.Error()
+		}
+		results = append(results, r)
+	}
+	return results
+}
+
+func (e *Executor) allowed(cmd string) bool {
+	for _, prefix := range e.cfg.Allowlist {
+		if strings.HasPrefix(cmd, prefix) {
+			return true
+		}
+	}
+	return false
+}
+
+func riskAt(plan *brain.Plan, i int) string {
+	if i < len(plan.Risks) {
+		return plan.Risks[i]
+	}
+	return "unspecified"
+}
+
+func approve(cmd, risk string) bool {
+	fmt.Printf("vigild: run `%s`? risk: %s [y/N] ", cmd, risk)
+	line, _ := bufio.NewReader(os.Stdin).ReadString('\n')
+	return strings.EqualFold(strings.TrimSpace(line), "y")
+}

@@ -20,33 +20,62 @@ import (
 	"github.com/s4chdev/vigild/internal/watcher"
 )
 
+type agent struct {
+	check    func() watcher.Status
+	collect  func(watcher.Status) collector.Evidence
+	diagnose func(collector.Evidence) (*brain.Plan, error)
+	execute  func(*brain.Plan) []executor.Result
+	verify   func() bool
+	reporter *report.Reporter
+}
+
 func main() {
 	configPath := flag.String("config", "vigild.yaml", "path to config file")
 	dryRun := flag.Bool("dry-run", false, "show fix plans without executing")
+	once := flag.Bool("once", false, "check once, preview any fix plan, and exit")
 	flag.Parse()
 
 	cfg, err := config.Load(*configPath)
 	if err != nil {
 		log.Fatalf("vigild: load config: %v", err)
 	}
-	if *dryRun {
-		cfg.DryRun = true
-	}
+	cfg.DryRun = cfg.DryRun || *dryRun || *once
 
-	w := watcher.New(cfg)
-	c := collector.New(cfg)
-	b := brain.New(cfg)
-	e := executor.New(cfg)
-	v := verifier.New(cfg)
-	r := report.New(cfg)
+	a := agent{
+		check:    watcher.New(cfg).Check,
+		collect:  collector.New(cfg).Collect,
+		diagnose: brain.New(cfg).Diagnose,
+		execute:  executor.New(cfg).Execute,
+		verify:   verifier.New(cfg).Verify,
+		reporter: report.New(cfg),
+	}
 
 	stop := make(chan os.Signal, 1)
 	signal.Notify(stop, syscall.SIGINT, syscall.SIGTERM)
+	defer signal.Stop(stop)
 
-	fmt.Printf("vigild: watching %s every %ds (dry-run=%v)\n",
-		cfg.HealthURL, cfg.PollIntervalSeconds, cfg.DryRun)
+	if *once {
+		fmt.Printf("vigild: checking %s once (dry-run=true)\n", cfg.HealthURL)
+	} else {
+		fmt.Printf("vigild: watching %s every %ds (dry-run=%v)\n",
+			cfg.HealthURL, cfg.PollIntervalSeconds, cfg.DryRun)
+	}
+	if err := a.run(*once, time.Duration(cfg.PollIntervalSeconds)*time.Second, stop); err != nil {
+		log.Fatalf("vigild: %v", err)
+	}
+}
 
-	ticker := time.NewTicker(time.Duration(cfg.PollIntervalSeconds) * time.Second)
+func (a agent) run(once bool, interval time.Duration, stop <-chan os.Signal) error {
+	if once {
+		status := a.check()
+		if status.Healthy {
+			fmt.Println("vigild: health check passed")
+			return nil
+		}
+		return a.handleFailure(status, true)
+	}
+
+	ticker := time.NewTicker(interval)
 	defer ticker.Stop()
 	var lastAttempt time.Time
 
@@ -54,9 +83,9 @@ func main() {
 		select {
 		case <-stop:
 			fmt.Println("vigild: shutting down")
-			return
+			return nil
 		case <-ticker.C:
-			status := w.Check()
+			status := a.check()
 			if status.Healthy {
 				lastAttempt = time.Time{}
 				continue
@@ -65,29 +94,39 @@ func main() {
 				continue // cooldown: do not spam Nexus every poll
 			}
 			lastAttempt = time.Now()
-			fmt.Printf("vigild: failure detected: %s\n", status.Reason)
-			incident := r.Start(status)
-
-			evidence := c.Collect(status)
-			incident.AddEvidence(evidence)
-
-			plan, err := b.Diagnose(evidence)
-			if err != nil {
-				log.Printf("vigild: diagnose: %v", err)
-				incident.Fail(err)
-				r.Save(incident)
-				continue
+			if err := a.handleFailure(status, false); err != nil {
+				log.Printf("vigild: %v", err)
 			}
-			incident.AddPlan(plan)
-			fmt.Printf("vigild: diagnosis: %s\n", plan.Diagnosis)
-
-			results := e.Execute(plan)
-			incident.AddResults(results)
-
-			recovered := v.Verify()
-			incident.Finish(recovered)
-			path := r.Save(incident)
-			fmt.Printf("vigild: recovered=%v report=%s\n", recovered, path)
 		}
 	}
+}
+
+func (a agent) handleFailure(status watcher.Status, previewOnly bool) error {
+	fmt.Printf("vigild: failure detected: %s\n", status.Reason)
+	incident := a.reporter.Start(status)
+
+	evidence := a.collect(status)
+	incident.AddEvidence(evidence)
+
+	plan, err := a.diagnose(evidence)
+	if err != nil {
+		incident.Fail(err)
+		a.reporter.Save(incident)
+		return fmt.Errorf("diagnose: %w", err)
+	}
+	incident.AddPlan(plan)
+	fmt.Printf("vigild: diagnosis: %s\n", plan.Diagnosis)
+
+	incident.AddResults(a.execute(plan))
+	if previewOnly {
+		path := a.reporter.Save(incident)
+		fmt.Printf("vigild: plan preview report=%s\n", path)
+		return nil
+	}
+
+	recovered := a.verify()
+	incident.Finish(recovered)
+	path := a.reporter.Save(incident)
+	fmt.Printf("vigild: recovered=%v report=%s\n", recovered, path)
+	return nil
 }

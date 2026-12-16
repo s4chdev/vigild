@@ -2,7 +2,9 @@ package report
 
 import (
 	"encoding/json"
+
 	"fmt"
+	"github.com/s4chdev/vigild/internal/executor"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -24,7 +26,8 @@ type Entry struct {
 	Reason               string    `json:"reason"`
 	Recovered            bool      `json:"recovered"`
 	DryRun               bool      `json:"dry_run,omitempty"`
-	Report               string    `json:"report"` // filename inside the report dir
+	Outcome              string    `json:"outcome,omitempty"` // recovered, dry-run preview, diagnosis failed, plan blocked, not approved, command failed, recovery not verified
+	Report               string    `json:"report"`            // filename inside the report dir
 	NexusCalls           int       `json:"nexus_calls"`
 	TotalNexusTime       string    `json:"total_nexus_time,omitempty"`      // Go duration, e.g. "300ms"
 	DetectionToRecovery  string    `json:"detection_to_recovery,omitempty"` // Go duration, only when recovered
@@ -47,6 +50,7 @@ func appendIndex(dir string, i *Incident, reportPath string) error {
 		Reason:         i.Reason,
 		Recovered:      i.Recovered,
 		DryRun:         i.DryRun,
+		Outcome:        incidentOutcome(i),
 		Report:         filepath.Base(reportPath),
 		NexusCalls:     len(rounds),
 		TotalNexusTime: total.Round(time.Millisecond).String(),
@@ -67,6 +71,50 @@ func appendIndex(dir string, i *Incident, reportPath string) error {
 		return err
 	}
 	return f.Close()
+}
+
+// incidentOutcome classifies a finished incident for history and
+// stats. Unrecovered is not one thing: a blocked plan is the safety
+// model working, a diagnosis error is not, and stats must not merge
+// them into a single misleading denominator.
+func incidentOutcome(i *Incident) string {
+	switch {
+	case i.DryRun:
+		return "dry-run preview"
+	case i.Recovered:
+		return "recovered"
+	case i.Err != nil:
+		return "diagnosis failed"
+	}
+	results := i.Results
+	if i.Retry != nil {
+		results = append(append([]executor.Result{}, results...), i.Retry.Results...)
+	}
+	return outcomeFromSkips(func(yield func(skipped, err string) bool) {
+		for _, r := range results {
+			if !yield(r.Skipped, r.Err) {
+				return
+			}
+		}
+	})
+}
+
+func outcomeFromSkips(each func(yield func(skipped, err string) bool)) string {
+	outcome := "recovery not verified"
+	each(func(skipped, err string) bool {
+		switch {
+		case strings.HasPrefix(skipped, "blocked:") || strings.HasPrefix(skipped, "plan invalid:"):
+			outcome = "plan blocked"
+			return false
+		case skipped == "not approved":
+			outcome = "not approved"
+			return false
+		case err != "":
+			outcome = "command failed"
+		}
+		return true
+	})
+	return outcome
 }
 
 // LoadHistory returns incident history newest first. It reads
@@ -185,6 +233,7 @@ func parseReport(name, body string) Entry {
 		entry.Recovered = m[1] == "true"
 	}
 	entry.DryRun = dryRunRe.MatchString(body)
+	entry.Outcome = reportOutcome(entry, body)
 	if m := detectionRe.FindStringSubmatch(body); m != nil {
 		if d, err := time.ParseDuration(m[1]); err == nil {
 			entry.DetectionToRecovery = m[1]
@@ -223,6 +272,34 @@ func parseReport(name, body string) Entry {
 	return entry
 }
 
+var (
+	diagnosisFailedRe = regexp.MustCompile(`(?m)^## Error$|Diagnosis failed`)
+	planBlockedRe     = regexp.MustCompile(`\(skipped: (blocked:|plan invalid:)`)
+	notApprovedRe     = regexp.MustCompile(`\(skipped: not approved\)`)
+	commandFailedRe   = regexp.MustCompile(`\(error: `)
+)
+
+// reportOutcome classifies a parsed report the same way
+// incidentOutcome classifies a live incident.
+func reportOutcome(entry Entry, body string) string {
+	switch {
+	case entry.DryRun:
+		return "dry-run preview"
+	case entry.Recovered:
+		return "recovered"
+	case diagnosisFailedRe.MatchString(body):
+		return "diagnosis failed"
+	case planBlockedRe.MatchString(body):
+		return "plan blocked"
+	case notApprovedRe.MatchString(body):
+		return "not approved"
+	case commandFailedRe.MatchString(body):
+		return "command failed"
+	default:
+		return "recovery not verified"
+	}
+}
+
 // FormatHistory renders history as plain lines, newest first.
 func FormatHistory(entries []Entry) string {
 	if len(entries) == 0 {
@@ -230,10 +307,11 @@ func FormatHistory(entries []Entry) string {
 	}
 	var b strings.Builder
 	for _, e := range entries {
-		recovered := "not recovered"
-		if e.DryRun {
-			recovered = "dry-run preview"
-		} else if e.Recovered {
+		recovered := e.Outcome
+		if recovered == "" {
+			recovered = "not recovered"
+		}
+		if e.Recovered {
 			recovered = "recovered"
 			if e.DetectionToRecovery != "" {
 				recovered += " in " + e.DetectionToRecovery
@@ -261,6 +339,7 @@ type Stats struct {
 	Incidents               int // real incidents, dry-run previews excluded
 	DryRuns                 int
 	Recovered               int
+	Outcomes                map[string]int // unrecovered real incidents by outcome
 	NexusCalls              int
 	CallsWithLatency        int // subset of NexusCalls with a recorded latency
 	TotalNexusTime          time.Duration
@@ -286,6 +365,11 @@ func LoadStats(dir string) (Stats, error) {
 			stats.Incidents++
 			if e.Recovered {
 				stats.Recovered++
+			} else {
+				if stats.Outcomes == nil {
+					stats.Outcomes = map[string]int{}
+				}
+				stats.Outcomes[e.Outcome]++
 			}
 		}
 		stats.NexusCalls += e.NexusCalls
@@ -334,6 +418,15 @@ func (s Stats) Markdown(dir string) string {
 		fmt.Fprintf(&b, "- Dry-run previews: %d (plan only, nothing executed, not counted above)\n", s.DryRuns)
 	}
 	fmt.Fprintf(&b, "- Recovered: %d of %d\n", s.Recovered, s.Incidents)
+	if unrecovered := s.Incidents - s.Recovered; unrecovered > 0 && len(s.Outcomes) > 0 {
+		parts := []string{}
+		for _, outcome := range []string{"diagnosis failed", "plan blocked", "not approved", "command failed", "recovery not verified"} {
+			if n := s.Outcomes[outcome]; n > 0 {
+				parts = append(parts, fmt.Sprintf("%s: %d", outcome, n))
+			}
+		}
+		fmt.Fprintf(&b, "- Not recovered: %d (%s)\n", unrecovered, strings.Join(parts, ", "))
+	}
 	if s.CallsWithLatency < s.NexusCalls {
 		fmt.Fprintf(&b, "- Nexus calls: %d (%d with recorded latency, earlier reports recorded the served model only)\n",
 			s.NexusCalls, s.CallsWithLatency)

@@ -100,7 +100,7 @@ func TestLoadHistoryNewestFirstFromIndex(t *testing.T) {
 		t.Fatalf("history = %+v, want newer first", entries)
 	}
 	out := FormatHistory(entries)
-	if !strings.Contains(out, "not recovered") || !strings.Contains(out, "nexus_calls=1") {
+	if !strings.Contains(out, "recovery not verified") || !strings.Contains(out, "nexus_calls=1") {
 		t.Errorf("FormatHistory missing facts:\n%s", out)
 	}
 }
@@ -275,5 +275,48 @@ func TestStatsSeparatesDryRunPreviews(t *testing.T) {
 	}
 	if out := FormatHistory(entries); !strings.Contains(out, "dry-run preview") {
 		t.Errorf("history must label the preview, not call it unrecovered:\n%s", out)
+	}
+}
+
+func TestStatsOutcomeBreakdown(t *testing.T) {
+	dir := t.TempDir()
+	reports := map[string]string{
+		"incident-20261216-080000.md": "- Detected: 2026-12-16T08:00:00Z\n- Reason: down\n- Recovered: false\n\n## Error\n\nnexus: connection refused\n",
+		"incident-20261216-081000.md": "- Detected: 2026-12-16T08:10:00Z\n- Reason: down\n- Recovered: false\n\n## Actions\n\n- `docker restart other-app` (skipped: blocked: not on allowlist)\n",
+		"incident-20261216-082000.md": "- Detected: 2026-12-16T08:20:00Z\n- Reason: down\n- Recovered: false\n\n## Actions\n\n- `docker start vigild-demo-app` (skipped: not approved)\n",
+		"incident-20261216-083000.md": "- Detected: 2026-12-16T08:30:00Z\n- Reason: down\n- Recovered: false\n\n## Actions\n\n- `docker start vigild-demo-app` (error: exit status 1)\n",
+		"incident-20261216-084000.md": "- Detected: 2026-12-16T08:40:00Z\n- Reason: down\n- Recovered: true\n- Detection to recovery: 9s\n",
+	}
+	for name, body := range reports {
+		if err := os.WriteFile(filepath.Join(dir, name), []byte(body), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	stats, err := LoadStats(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if stats.Incidents != 5 || stats.Recovered != 1 {
+		t.Errorf("stats = %+v, want 5 incidents, 1 recovered", stats)
+	}
+	for _, outcome := range []string{"diagnosis failed", "plan blocked", "not approved", "command failed"} {
+		if stats.Outcomes[outcome] != 1 {
+			t.Errorf("outcomes[%q] = %d, want 1 (all: %v)", outcome, stats.Outcomes[outcome], stats.Outcomes)
+		}
+	}
+	md := stats.Markdown(dir)
+	want := "- Not recovered: 4 (diagnosis failed: 1, plan blocked: 1, not approved: 1, command failed: 1)"
+	if !strings.Contains(md, want) {
+		t.Errorf("stats markdown missing %q:\n%s", want, md)
+	}
+	entries, err := LoadHistory(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	out := FormatHistory(entries)
+	for _, label := range []string{"diagnosis failed", "plan blocked", "not approved", "command failed", "recovered in 9s"} {
+		if !strings.Contains(out, label) {
+			t.Errorf("history missing outcome label %q:\n%s", label, out)
+		}
 	}
 }

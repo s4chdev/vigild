@@ -21,13 +21,14 @@ nexus:
 
 executor:
   require_approval: true
+  # Narrow allowlist: demo container and backup restore only.
+  # Shared machine: never allow generic restarts.
   allowlist:
-    - "docker restart"
-    - "docker start"
-    - "systemctl restart nginx"
-    - "systemctl reload nginx"
+    - "docker restart vigild-demo-app"
+    - "docker start vigild-demo-app"
     - "nginx -t"
-    - "cp"
+    - "cp /etc/nginx/nginx.conf.vigild-backup /etc/nginx/nginx.conf"
+    - "systemctl reload nginx"
 
 report:
   dir: "./incidents"

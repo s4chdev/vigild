@@ -18,9 +18,19 @@ type Result struct {
 	Skipped string
 }
 
-type Executor struct{ cfg *config.Config }
+type Executor struct {
+	cfg *config.Config
+	run func(string, ...string) ([]byte, error)
+}
 
-func New(cfg *config.Config) *Executor { return &Executor{cfg: cfg} }
+func New(cfg *config.Config) *Executor {
+	return &Executor{
+		cfg: cfg,
+		run: func(name string, args ...string) ([]byte, error) {
+			return exec.Command(name, args...).CombinedOutput()
+		},
+	}
+}
 
 // Execute runs allowlisted commands from the plan, after approval.
 // Anything not on the allowlist is blocked and explained.
@@ -42,7 +52,7 @@ func (e *Executor) Execute(plan *brain.Plan) []Result {
 			continue
 		}
 		parts := strings.Fields(cmd)
-		out, err := exec.Command(parts[0], parts[1:]...).CombinedOutput()
+		out, err := e.run(parts[0], parts[1:]...)
 		r := Result{Command: cmd, Output: string(out)}
 		if err != nil {
 			r.Err = err.Error()
@@ -57,9 +67,11 @@ func (e *Executor) Execute(plan *brain.Plan) []Result {
 // different container whose name starts the same way, which is
 // exactly what the shared-VPS safety model must not allow.
 func (e *Executor) allowed(cmd string) bool {
-	cmd = strings.Join(strings.Fields(cmd), " ")
+	if strings.TrimSpace(cmd) == "" {
+		return false
+	}
 	for _, entry := range e.cfg.Allowlist {
-		if cmd == strings.Join(strings.Fields(entry), " ") {
+		if cmd == entry {
 			return true
 		}
 	}

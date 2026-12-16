@@ -240,3 +240,17 @@ func TestHandleFailurePublishesDashboardEvents(t *testing.T) {
 		t.Errorf("recovery event = %+v, want recovered=true", pub.events[4])
 	}
 }
+
+func TestValidateNexusConfig(t *testing.T) {
+	if err := validateNexusConfig(&config.Config{}); err == nil {
+		t.Error("empty endpoint: error = nil, want fail fast")
+	}
+	cfg := &config.Config{NexusEndpoint: "https://example.invalid", NexusAPIKeyEnv: "VIGILD_TEST_KEY_THAT_IS_UNSET"}
+	if err := validateNexusConfig(cfg); err == nil || !strings.Contains(err.Error(), "VIGILD_TEST_KEY_THAT_IS_UNSET") {
+		t.Errorf("missing key: error = %v, want it to name the env var", err)
+	}
+	t.Setenv("VIGILD_TEST_KEY_THAT_IS_UNSET", "test-key")
+	if err := validateNexusConfig(cfg); err != nil {
+		t.Errorf("configured: error = %v, want nil", err)
+	}
+}

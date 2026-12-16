@@ -61,6 +61,9 @@ func main() {
 		log.Fatalf("vigild: load config: %v", err)
 	}
 	cfg.DryRun = cfg.DryRun || *dryRun || *once
+	if err := validateNexusConfig(cfg); err != nil {
+		log.Fatalf("vigild: %v", err)
+	}
 
 	b := brain.New(cfg)
 	col := collector.New(cfg)
@@ -132,6 +135,13 @@ func (a agent) run(once bool, interval time.Duration, stop <-chan os.Signal) err
 			}
 			lastAttempt = time.Now()
 			if err := a.handleFailure(status, false); err != nil {
+				if brain.IsPermanent(err) {
+					// An invalid key or missing config fails the
+					// same way every cooldown. Stop loudly so the
+					// operator fixes it, instead of writing an
+					// incident report per retry.
+					return fmt.Errorf("permanent Nexus error, stopping instead of retrying: %w", err)
+				}
 				log.Printf("vigild: %v", err)
 			}
 		}
@@ -318,4 +328,17 @@ func priorActions(results []executor.Result) []brain.PriorAction {
 		actions = append(actions, brain.PriorAction{Command: r.Command, Outcome: outcome})
 	}
 	return actions
+}
+
+// validateNexusConfig fails fast at startup on setup problems that
+// would otherwise surface as a diagnosis failure on the first
+// incident, and again on every retry after it.
+func validateNexusConfig(cfg *config.Config) error {
+	if cfg.NexusEndpoint == "" {
+		return fmt.Errorf("nexus endpoint is not configured in the config file")
+	}
+	if cfg.NexusAPIKeyEnv != "" && os.Getenv(cfg.NexusAPIKeyEnv) == "" {
+		return fmt.Errorf("%s is not set: export the Fireworks API key before starting vigild", cfg.NexusAPIKeyEnv)
+	}
+	return nil
 }

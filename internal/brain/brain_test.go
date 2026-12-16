@@ -245,3 +245,42 @@ func TestReinvestigateIncludesPriorAttempt(t *testing.T) {
 		}
 	}
 }
+
+func TestPermanentErrors(t *testing.T) {
+	for _, tc := range []struct {
+		status    int
+		permanent bool
+	}{
+		{http.StatusUnauthorized, true},
+		{http.StatusForbidden, true},
+		{http.StatusInternalServerError, false},
+		{http.StatusTooManyRequests, false},
+	} {
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.WriteHeader(tc.status)
+			_, _ = w.Write([]byte(`{"error":"nope"}`))
+		}))
+		b := New(testConfig(server.URL))
+		_, err := b.Investigate(collector.Evidence{Reason: "down"}, func(string) string { return "" })
+		server.Close()
+		if err == nil {
+			t.Fatalf("status %d: error = nil", tc.status)
+		}
+		if got := IsPermanent(err); got != tc.permanent {
+			t.Errorf("status %d: IsPermanent = %v, want %v (err: %v)", tc.status, got, tc.permanent, err)
+		}
+		if tc.status == http.StatusUnauthorized && !strings.Contains(err.Error(), "nexus returned 401") {
+			t.Errorf("401 error text changed: %v", err)
+		}
+	}
+}
+
+func TestMissingAPIKeyIsPermanent(t *testing.T) {
+	cfg := testConfig("http://127.0.0.1:1/unreachable")
+	cfg.NexusAPIKeyEnv = "VIGILD_TEST_KEY_THAT_IS_UNSET"
+	b := New(cfg)
+	_, err := b.Investigate(collector.Evidence{Reason: "down"}, func(string) string { return "" })
+	if !IsPermanent(err) {
+		t.Errorf("missing key error = %v, want permanent", err)
+	}
+}

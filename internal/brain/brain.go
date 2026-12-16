@@ -3,6 +3,7 @@ package brain
 import (
 	"bytes"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -14,6 +15,36 @@ import (
 	"github.com/s4chdev/vigild/internal/config"
 	"github.com/s4chdev/vigild/internal/redact"
 )
+
+// HTTPError is a non-200 response from Nexus.
+type HTTPError struct {
+	StatusCode int
+	Body       string
+}
+
+func (e *HTTPError) Error() string {
+	return fmt.Sprintf("nexus returned %d: %s", e.StatusCode, e.Body)
+}
+
+// ErrNotConfigured marks a Nexus setup problem that retrying cannot
+// fix: no endpoint, or the API key env var is unset.
+var ErrNotConfigured = errors.New("nexus not configured")
+
+// IsPermanent reports whether err will keep failing until the
+// operator fixes configuration and restarts. Auth failures are the
+// case that matters: a watcher retrying an invalid key every
+// cooldown writes an incident report each time and heals nothing.
+func IsPermanent(err error) bool {
+	if errors.Is(err, ErrNotConfigured) {
+		return true
+	}
+	var httpErr *HTTPError
+	if errors.As(err, &httpErr) {
+		return httpErr.StatusCode == http.StatusUnauthorized ||
+			httpErr.StatusCode == http.StatusForbidden
+	}
+	return false
+}
 
 // Plan is the structured diagnosis and fix plan returned by Nexus.
 type Plan struct {
@@ -121,7 +152,7 @@ func (b *Brain) Reinvestigate(ev collector.Evidence, prior Prior, probe ProbeRun
 
 func (b *Brain) investigate(ev collector.Evidence, followup string, maxEvidence int, probe ProbeRunner) (*Investigation, error) {
 	if b.cfg.NexusEndpoint == "" {
-		return nil, fmt.Errorf("nexus endpoint not configured")
+		return nil, fmt.Errorf("%w: endpoint is empty", ErrNotConfigured)
 	}
 	var targets []string
 	for _, tg := range b.cfg.Targets {
@@ -212,7 +243,14 @@ func (b *Brain) call(messages []map[string]string) (string, string, time.Duratio
 		return "", "", 0, err
 	}
 	req.Header.Set("Content-Type", "application/json")
-	if key := os.Getenv(b.cfg.NexusAPIKeyEnv); key != "" {
+	key := ""
+	if b.cfg.NexusAPIKeyEnv != "" {
+		key = os.Getenv(b.cfg.NexusAPIKeyEnv)
+		if key == "" {
+			return "", "", 0, fmt.Errorf("%w: %s is not set", ErrNotConfigured, b.cfg.NexusAPIKeyEnv)
+		}
+	}
+	if key != "" {
 		req.Header.Set("Authorization", "Bearer "+key)
 	}
 	start := time.Now()
@@ -227,7 +265,7 @@ func (b *Brain) call(messages []map[string]string) (string, string, time.Duratio
 		return "", "", 0, err
 	}
 	if resp.StatusCode != http.StatusOK {
-		return "", "", 0, fmt.Errorf("nexus returned %d: %s", resp.StatusCode, truncate(string(data), 500))
+		return "", "", 0, &HTTPError{StatusCode: resp.StatusCode, Body: truncate(string(data), 500)}
 	}
 	return parseChat(data, latency)
 }

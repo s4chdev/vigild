@@ -80,7 +80,10 @@ Verifier <--recovered?-- Executor <--approved plan (allowlist only)
    approve, or mutate anything. Approval stays in the terminal.
 
 A 60 second cooldown between diagnosis attempts stops the loop from
-spamming Nexus on every poll while a service stays down.
+spamming Nexus on every poll while a service stays down. Permanent
+Nexus errors stop the watcher instead of retrying: a missing API key
+fails fast at startup, and a 401 or 403 from Nexus exits with a clear
+message rather than writing an incident report per retry.
 
 ## Safety model
 

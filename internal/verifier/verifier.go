@@ -1,31 +1,28 @@
 package verifier
 
 import (
-	"net/http"
 	"time"
 
 	"github.com/s4chdev/vigild/internal/config"
+	"github.com/s4chdev/vigild/internal/watcher"
 )
 
 type Verifier struct {
-	cfg    *config.Config
-	client *http.Client
+	watcher *watcher.Watcher
 }
 
 func New(cfg *config.Config) *Verifier {
-	return &Verifier{cfg: cfg, client: &http.Client{Timeout: 3 * time.Second}}
+	return &Verifier{watcher: watcher.New(cfg)}
 }
 
-// Verify polls health for up to 30 seconds after a fix.
+// Verify polls full health for up to 30 seconds after a fix. Full health
+// includes the docker-nginx config test, not just HTTP: after a bad-config
+// break HTTP never went down, so HTTP alone would call anything recovered.
 func (v *Verifier) Verify() bool {
 	deadline := time.Now().Add(30 * time.Second)
 	for time.Now().Before(deadline) {
-		resp, err := v.client.Get(v.cfg.HealthURL)
-		if err == nil {
-			resp.Body.Close()
-			if resp.StatusCode == http.StatusOK {
-				return true
-			}
+		if v.watcher.Check().Healthy {
+			return true
 		}
 		time.Sleep(2 * time.Second)
 	}

@@ -5,13 +5,17 @@ dry_run: true
 
 targets:
   - name: app
-    kind: docker        # docker | systemd | nginx
+    kind: docker        # docker | docker-nginx | systemd | nginx
     container: vigild-demo-app
+  # Bad-config demo target. Paths are INSIDE the demo container, never
+  # host Nginx, so breaking and healing it cannot touch real apps that
+  # share the VPS. The watcher runs `nginx -t` in the container because
+  # HTTP stays 200 on a bad config (the old config keeps serving).
   - name: web
-    kind: nginx
-    service: nginx
-    config_path: /etc/nginx/nginx.conf
-    backup_path: /etc/nginx/nginx.conf.vigild-backup
+    kind: docker-nginx
+    container: vigild-demo-app
+    config_path: /etc/nginx/conf.d/default.conf
+    backup_path: /etc/nginx/conf.d/default.conf.vigild-backup
 
 nexus:
   # Nexus Auto, open weights only. Fill from your Nexus setup.
@@ -21,14 +25,15 @@ nexus:
 
 executor:
   require_approval: true
-  # Narrow allowlist: demo container and backup restore only.
-  # Shared machine: never allow generic restarts.
+  # Narrow allowlist: demo container only, exact match.
+  # Shared machine: never allow generic restarts, host systemctl, or
+  # host config paths.
   allowlist:
     - "docker restart vigild-demo-app"
     - "docker start vigild-demo-app"
-    - "nginx -t"
-    - "cp /etc/nginx/nginx.conf.vigild-backup /etc/nginx/nginx.conf"
-    - "systemctl reload nginx"
+    - "docker exec vigild-demo-app cp /etc/nginx/conf.d/default.conf.vigild-backup /etc/nginx/conf.d/default.conf"
+    - "docker exec vigild-demo-app nginx -t"
+    - "docker exec vigild-demo-app nginx -s reload"
 
 report:
   dir: "./incidents"

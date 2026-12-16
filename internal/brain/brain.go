@@ -40,6 +40,7 @@ Hard rules:
 - No investigative commands (no ss, journalctl, systemctl status, curl). Evidence is already collected.
 - No placeholders like <unit-name>. Use the exact target names provided.
 - Prefer the smallest fix: start or restart the failed target, or restore its config backup.
+- If the failure is an nginx config test failure, restore the config backup first, then test the config, then reload, in that order, using only allowlisted commands.
 - One risk string per command, same order.`
 
 // Diagnose sends evidence to Nexus (open weights via Nexus Auto) and parses the plan.
@@ -49,7 +50,7 @@ func (b *Brain) Diagnose(ev collector.Evidence) (*Plan, error) {
 	}
 	var targets []string
 	for _, tg := range b.cfg.Targets {
-		targets = append(targets, fmt.Sprintf("%s kind=%s container=%s service=%s", tg.Name, tg.Kind, tg.Container, tg.Service))
+		targets = append(targets, fmt.Sprintf("%s kind=%s container=%s service=%s config=%s backup=%s", tg.Name, tg.Kind, tg.Container, tg.Service, tg.ConfigPath, tg.BackupPath))
 	}
 	prompt := fmt.Sprintf("Failure: %s\nTargets: %s\nAllowlist (commands must match exactly): %s\nService: %s\nExit state: %s\nLogs:\n%s",
 		ev.Reason, strings.Join(targets, "; "), strings.Join(b.cfg.Allowlist, " | "), ev.Service, ev.ExitState, truncate(ev.Logs, 8000))

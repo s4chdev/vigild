@@ -34,6 +34,13 @@ func (c *Collector) Collect(status watcher.Status) Evidence {
 		case "docker":
 			logs = append(logs, c.run("docker", "logs", "--tail", "100", t.Container))
 			ev.ExitState = c.run("docker", "inspect", "-f", "{{.State.Status}} exit={{.State.ExitCode}}", t.Container)
+		case "docker-nginx":
+			// Config test output is the evidence for a bad-config break.
+			// Read-only, and inside the demo container only.
+			logs = append(logs, "nginx -t in "+t.Container+":\n"+
+				c.run("docker", "exec", t.Container, "nginx", "-t"))
+			ev.Service = "docker-nginx container=" + t.Container +
+				" config=" + t.ConfigPath + " backup=" + t.BackupPath
 		case "nginx", "systemd":
 			logs = append(logs, c.run("journalctl", "-u", t.Service, "-n", "100", "--no-pager"))
 			ev.Service = c.run("systemctl", "status", t.Service, "--no-pager")

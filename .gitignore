@@ -1,0 +1,5 @@
+# Local config, built binary, and incident reports stay off GitHub.
+# Incident reports contain evidence logs from the machine.
+vigild.yaml
+/vigild
+incidents/

@@ -21,11 +21,16 @@ type Result struct {
 type Executor struct {
 	cfg *config.Config
 	run func(string, ...string) ([]byte, error)
+	// One shared reader: a fresh bufio.Reader per approval can buffer and
+	// swallow the next answer when a plan has several commands, which the
+	// nginx restore, test, reload sequence does.
+	in *bufio.Reader
 }
 
 func New(cfg *config.Config) *Executor {
 	return &Executor{
 		cfg: cfg,
+		in:  bufio.NewReader(os.Stdin),
 		run: func(name string, args ...string) ([]byte, error) {
 			return exec.Command(name, args...).CombinedOutput()
 		},
@@ -47,7 +52,7 @@ func (e *Executor) Execute(plan *brain.Plan) []Result {
 			fmt.Printf("vigild: dry-run, would run: %s\n", cmd)
 			continue
 		}
-		if e.cfg.RequireApproval && !approve(cmd, riskAt(plan, i)) {
+		if e.cfg.RequireApproval && !e.approve(cmd, riskAt(plan, i)) {
 			results = append(results, Result{Command: cmd, Skipped: "not approved"})
 			continue
 		}
@@ -85,8 +90,8 @@ func riskAt(plan *brain.Plan, i int) string {
 	return "unspecified"
 }
 
-func approve(cmd, risk string) bool {
+func (e *Executor) approve(cmd, risk string) bool {
 	fmt.Printf("vigild: run `%s`? risk: %s [y/N] ", cmd, risk)
-	line, _ := bufio.NewReader(os.Stdin).ReadString('\n')
+	line, _ := e.in.ReadString('\n')
 	return strings.EqualFold(strings.TrimSpace(line), "y")
 }

@@ -7,14 +7,16 @@ Sachdev's VPSs run multiple real apps. vigild must never touch them.
 1. **Demo isolation.** The demo app runs in its own Docker container
    (`vigild-demo-app`), own port, own network. Breaking it cannot affect
    other apps. Never demo by breaking a real service.
-2. **Nginx demo is config-restore only.** Backup first
-   (`nginx.conf.vigild-backup`), break only a vigild-owned server block if
-   possible, restore and `nginx -t` before reload. If other apps share the
-   same Nginx, test reload impact first or skip live reload in favour of
-   dry-run proof.
-3. **Allowlist is narrow.** Only commands naming the demo container or the
-   vigild backup restore. No generic `systemctl restart`, no `docker restart`
-   without the demo container name, no `rm`, no `kill` outside the demo.
+2. **Nginx demo stays inside the demo container.** The bad-config break
+   edits `/etc/nginx/conf.d/default.conf` inside `vigild-demo-app` only,
+   with the backup beside it in the container. Never edit host Nginx,
+   never `systemctl reload` on the host for the demo: other apps share
+   that Nginx. Health includes `docker exec vigild-demo-app nginx -t`
+   because HTTP stays 200 on a bad config, the old config keeps serving.
+3. **Allowlist is narrow.** Only exact commands naming the demo
+   container. No `systemctl` at all in the demo allowlist, no host config
+   paths, no generic `docker restart` without the demo container name,
+   no `rm`, no `kill` outside the demo.
 4. **Approval always on** for shared machines. No auto-execute mode.
 5. **Dry-run first** on any new machine or config change. Watch one full
    detect-diagnose-plan cycle before allowing execution.

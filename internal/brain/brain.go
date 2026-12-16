@@ -74,7 +74,9 @@ func (b *Brain) Diagnose(ev collector.Evidence) (*Plan, error) {
 	}
 	var chat struct {
 		Choices []struct {
-			Message struct{ Content string `json:"content"` } `json:"message"`
+			Message struct {
+				Content string `json:"content"`
+			} `json:"message"`
 		} `json:"choices"`
 	}
 	if err := json.Unmarshal(data, &chat); err != nil {

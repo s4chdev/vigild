@@ -3,12 +3,11 @@ package config
 import (
 	"fmt"
 	"os"
-	"strconv"
-	"strings"
+
+	"gopkg.in/yaml.v3"
 )
 
 // Config is vigild's runtime configuration.
-// TODO: replace the tiny parser with a real YAML library once dependencies land.
 type Config struct {
 	PollIntervalSeconds int
 	HealthURL           string
@@ -23,18 +22,42 @@ type Config struct {
 }
 
 type Target struct {
-	Name       string
-	Kind       string // docker | systemd | nginx
-	Container  string
-	Service    string
-	ConfigPath string
-	BackupPath string
+	Name       string `yaml:"name"`
+	Kind       string `yaml:"kind"` // docker | systemd | nginx
+	Container  string `yaml:"container"`
+	Service    string `yaml:"service"`
+	ConfigPath string `yaml:"config_path"`
+	BackupPath string `yaml:"backup_path"`
+}
+
+// fileConfig mirrors the YAML layout in examples/vigild.example.yaml.
+type fileConfig struct {
+	PollIntervalSeconds int      `yaml:"poll_interval_seconds"`
+	HealthURL           string   `yaml:"health_url"`
+	DryRun              bool     `yaml:"dry_run"`
+	Targets             []Target `yaml:"targets"`
+	Nexus               struct {
+		Endpoint  string `yaml:"endpoint"`
+		Model     string `yaml:"model"`
+		APIKeyEnv string `yaml:"api_key_env"`
+	} `yaml:"nexus"`
+	Executor struct {
+		RequireApproval *bool    `yaml:"require_approval"`
+		Allowlist       []string `yaml:"allowlist"`
+	} `yaml:"executor"`
+	Report struct {
+		Dir string `yaml:"dir"`
+	} `yaml:"report"`
 }
 
 func Load(path string) (*Config, error) {
 	data, err := os.ReadFile(path)
 	if err != nil {
 		return nil, err
+	}
+	var fc fileConfig
+	if err := yaml.Unmarshal(data, &fc); err != nil {
+		return nil, fmt.Errorf("parse config: %w", err)
 	}
 	cfg := &Config{
 		PollIntervalSeconds: 5,
@@ -43,40 +66,28 @@ func Load(path string) (*Config, error) {
 		NexusAPIKeyEnv:      "FIREWORKS_API_KEY",
 		RequireApproval:     true,
 		ReportDir:           "./incidents",
+		Targets:             fc.Targets,
+		Allowlist:           fc.Executor.Allowlist,
+		DryRun:              fc.DryRun,
+		NexusEndpoint:       fc.Nexus.Endpoint,
 	}
-	// Minimal key: value scan for top-level scalars. Targets and allowlist
-	// parsing lands with the YAML dependency.
-	for _, line := range strings.Split(string(data), "\n") {
-		line = strings.TrimSpace(line)
-		if line == "" || strings.HasPrefix(line, "#") || strings.HasPrefix(line, "-") {
-			continue
-		}
-		key, value, ok := strings.Cut(line, ":")
-		if !ok {
-			continue
-		}
-		key = strings.TrimSpace(key)
-		value = strings.Trim(strings.TrimSpace(value), `"'`)
-		switch key {
-		case "poll_interval_seconds":
-			if n, err := strconv.Atoi(value); err == nil {
-				cfg.PollIntervalSeconds = n
-			}
-		case "health_url":
-			cfg.HealthURL = value
-		case "dry_run":
-			cfg.DryRun = value == "true"
-		case "endpoint":
-			cfg.NexusEndpoint = value
-		case "model":
-			cfg.NexusModel = value
-		case "api_key_env":
-			cfg.NexusAPIKeyEnv = value
-		case "require_approval":
-			cfg.RequireApproval = value == "true"
-		case "dir":
-			cfg.ReportDir = value
-		}
+	if fc.PollIntervalSeconds > 0 {
+		cfg.PollIntervalSeconds = fc.PollIntervalSeconds
+	}
+	if fc.HealthURL != "" {
+		cfg.HealthURL = fc.HealthURL
+	}
+	if fc.Nexus.Model != "" {
+		cfg.NexusModel = fc.Nexus.Model
+	}
+	if fc.Nexus.APIKeyEnv != "" {
+		cfg.NexusAPIKeyEnv = fc.Nexus.APIKeyEnv
+	}
+	if fc.Executor.RequireApproval != nil {
+		cfg.RequireApproval = *fc.Executor.RequireApproval
+	}
+	if fc.Report.Dir != "" {
+		cfg.ReportDir = fc.Report.Dir
 	}
 	if cfg.HealthURL == "" {
 		return nil, fmt.Errorf("health_url is required")

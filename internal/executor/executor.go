@@ -52,9 +52,14 @@ func (e *Executor) Execute(plan *brain.Plan) []Result {
 	return results
 }
 
+// allowed requires an exact match. Prefix matching would let
+// "docker restart vigild-demo-app" also authorise restarting a
+// different container whose name starts the same way, which is
+// exactly what the shared-VPS safety model must not allow.
 func (e *Executor) allowed(cmd string) bool {
-	for _, prefix := range e.cfg.Allowlist {
-		if strings.HasPrefix(cmd, prefix) {
+	cmd = strings.Join(strings.Fields(cmd), " ")
+	for _, entry := range e.cfg.Allowlist {
+		if cmd == strings.Join(strings.Fields(entry), " ") {
 			return true
 		}
 	}

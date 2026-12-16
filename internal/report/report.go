@@ -33,10 +33,10 @@ func (r *Reporter) Start(status watcher.Status) *Incident {
 }
 
 func (i *Incident) AddEvidence(ev collector.Evidence) { i.Evidence = ev }
-func (i *Incident) AddPlan(p *brain.Plan)              { i.Plan = p }
-func (i *Incident) AddResults(res []executor.Result)   { i.Results = res }
-func (i *Incident) Finish(recovered bool)              { i.Recovered = recovered }
-func (i *Incident) Fail(err error)                     { i.Err = err }
+func (i *Incident) AddPlan(p *brain.Plan)             { i.Plan = p }
+func (i *Incident) AddResults(res []executor.Result)  { i.Results = res }
+func (i *Incident) Finish(recovered bool)             { i.Recovered = recovered }
+func (i *Incident) Fail(err error)                    { i.Err = err }
 
 // Save writes the incident timeline as markdown and returns its path.
 func (r *Reporter) Save(i *Incident) string {

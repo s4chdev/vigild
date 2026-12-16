@@ -1,0 +1,307 @@
+package report
+
+import (
+	"encoding/json"
+	"fmt"
+	"os"
+	"path/filepath"
+	"regexp"
+	"sort"
+	"strconv"
+	"strings"
+	"time"
+)
+
+// IndexName is the append-only incident index inside the report dir:
+// one JSON line per incident, so history and stats do not depend on
+// parsing markdown. Older report dirs without an index still work:
+// LoadHistory falls back to scanning the incident reports.
+const IndexName = "index.jsonl"
+
+// Entry is one incident in the persistent history.
+type Entry struct {
+	StartedAt            time.Time `json:"started_at"`
+	Reason               string    `json:"reason"`
+	Recovered            bool      `json:"recovered"`
+	Report               string    `json:"report"` // filename inside the report dir
+	NexusCalls           int       `json:"nexus_calls"`
+	TotalNexusTime       string    `json:"total_nexus_time,omitempty"`      // Go duration, e.g. "300ms"
+	DetectionToRecovery  string    `json:"detection_to_recovery,omitempty"` // Go duration, only when recovered
+	roundLatencies       []time.Duration
+	detectionToRecovery  time.Duration
+	hasDetectionRecovery bool
+}
+
+// appendIndex adds one JSON line for the incident. The caller
+// surfaces any error: a report that saved but did not index must
+// not fail silently.
+func appendIndex(dir string, i *Incident, reportPath string) error {
+	rounds := investigationRounds(i)
+	var total time.Duration
+	for _, r := range rounds {
+		total += r.Latency
+	}
+	entry := Entry{
+		StartedAt:      i.StartedAt,
+		Reason:         i.Reason,
+		Recovered:      i.Recovered,
+		Report:         filepath.Base(reportPath),
+		NexusCalls:     len(rounds),
+		TotalNexusTime: total.Round(time.Millisecond).String(),
+	}
+	if i.Recovered && !i.verifiedAt.IsZero() {
+		entry.DetectionToRecovery = i.verifiedAt.Sub(i.StartedAt).Round(time.Millisecond).String()
+	}
+	line, err := json.Marshal(entry)
+	if err != nil {
+		return err
+	}
+	f, err := os.OpenFile(filepath.Join(dir, IndexName), os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0o644)
+	if err != nil {
+		return err
+	}
+	defer f.Close()
+	if _, err := f.Write(append(line, '\n')); err != nil {
+		return err
+	}
+	return f.Close()
+}
+
+// LoadHistory returns incident history newest first. It reads
+// index.jsonl when present and falls back to scanning incident-*.md
+// reports for report dirs created before the index existed. A
+// missing or empty dir is not an error: it returns no entries.
+func LoadHistory(dir string) ([]Entry, error) {
+	indexPath := filepath.Join(dir, IndexName)
+	data, err := os.ReadFile(indexPath)
+	if err == nil {
+		var entries []Entry
+		for n, line := range strings.Split(string(data), "\n") {
+			if strings.TrimSpace(line) == "" {
+				continue
+			}
+			var entry Entry
+			if err := json.Unmarshal([]byte(line), &entry); err != nil {
+				return nil, fmt.Errorf("parse %s line %d: %w", indexPath, n+1, err)
+			}
+			entry.fillDurations()
+			entries = append(entries, entry)
+		}
+		sortNewestFirst(entries)
+		return entries, nil
+	}
+	if !os.IsNotExist(err) {
+		return nil, err
+	}
+	return scanReports(dir)
+}
+
+func (e *Entry) fillDurations() {
+	if d, err := time.ParseDuration(e.DetectionToRecovery); err == nil && e.DetectionToRecovery != "" {
+		e.detectionToRecovery = d
+		e.hasDetectionRecovery = true
+	}
+}
+
+func sortNewestFirst(entries []Entry) {
+	sort.SliceStable(entries, func(a, b int) bool {
+		return entries[a].StartedAt.After(entries[b].StartedAt)
+	})
+}
+
+// scanReports rebuilds history from incident markdown files. It is
+// the fallback for pre-index report dirs and the source for stats,
+// which needs per-round latencies the index does not store.
+func scanReports(dir string) ([]Entry, error) {
+	names, err := filepath.Glob(filepath.Join(dir, "incident-*.md"))
+	if err != nil {
+		return nil, err
+	}
+	var entries []Entry
+	for _, name := range names {
+		data, err := os.ReadFile(name)
+		if err != nil {
+			return nil, err
+		}
+		entries = append(entries, parseReport(filepath.Base(name), string(data)))
+	}
+	sortNewestFirst(entries)
+	return entries, nil
+}
+
+var (
+	detectedRe  = regexp.MustCompile(`(?m)^- Detected: (\S+)`)
+	reasonRe    = regexp.MustCompile(`(?m)^- Reason: (.*)$`)
+	recoveredRe = regexp.MustCompile(`(?m)^- Recovered: (true|false)`)
+	detectionRe = regexp.MustCompile(`(?m)^- Detection to recovery: (\S+)`)
+	roundRe     = regexp.MustCompile(`(?m)^- Round \d+: .*latency (\S+)\s*$`)
+	totalRe     = regexp.MustCompile(`(?m)^- Total Nexus time: (\S+) across (\d+) call`)
+)
+
+// parseReport extracts the recorded facts from one incident report.
+// Only numbers actually written in the report are used.
+func parseReport(name, body string) Entry {
+	entry := Entry{Report: name}
+	if m := detectedRe.FindStringSubmatch(body); m != nil {
+		if at, err := time.Parse(time.RFC3339Nano, m[1]); err == nil {
+			entry.StartedAt = at
+		}
+	}
+	if entry.StartedAt.IsZero() {
+		// Old filenames: incident-20060102-150405.md, new ones carry
+		// nanoseconds after the seconds. Either way the date and time
+		// prefix sorts and displays correctly.
+		stamp := strings.TrimSuffix(strings.TrimPrefix(name, "incident-"), ".md")
+		if len(stamp) >= len("20060102-150405") {
+			if at, err := time.ParseInLocation("20060102-150405", stamp[:len("20060102-150405")], time.Local); err == nil {
+				entry.StartedAt = at
+			}
+		}
+	}
+	if m := reasonRe.FindStringSubmatch(body); m != nil {
+		entry.Reason = strings.TrimSpace(m[1])
+	}
+	if m := recoveredRe.FindStringSubmatch(body); m != nil {
+		entry.Recovered = m[1] == "true"
+	}
+	if m := detectionRe.FindStringSubmatch(body); m != nil {
+		if d, err := time.ParseDuration(m[1]); err == nil {
+			entry.DetectionToRecovery = m[1]
+			entry.detectionToRecovery = d
+			entry.hasDetectionRecovery = true
+		}
+	}
+	for _, m := range roundRe.FindAllStringSubmatch(body, -1) {
+		if d, err := time.ParseDuration(m[1]); err == nil {
+			entry.roundLatencies = append(entry.roundLatencies, d)
+		}
+	}
+	entry.NexusCalls = len(entry.roundLatencies)
+	if m := totalRe.FindStringSubmatch(body); m != nil {
+		entry.TotalNexusTime = m[1]
+		if entry.NexusCalls == 0 {
+			if n, err := strconv.Atoi(m[2]); err == nil {
+				entry.NexusCalls = n
+			}
+		}
+	}
+	if entry.TotalNexusTime == "" && len(entry.roundLatencies) > 0 {
+		var total time.Duration
+		for _, d := range entry.roundLatencies {
+			total += d
+		}
+		entry.TotalNexusTime = total.Round(time.Millisecond).String()
+	}
+	return entry
+}
+
+// FormatHistory renders history as plain lines, newest first.
+func FormatHistory(entries []Entry) string {
+	if len(entries) == 0 {
+		return "No incidents recorded yet.\n"
+	}
+	var b strings.Builder
+	for _, e := range entries {
+		recovered := "not recovered"
+		if e.Recovered {
+			recovered = "recovered"
+			if e.DetectionToRecovery != "" {
+				recovered += " in " + e.DetectionToRecovery
+			}
+		}
+		fmt.Fprintf(&b, "%s  %s  nexus_calls=%d", e.StartedAt.Format(time.RFC3339), recovered, e.NexusCalls)
+		if e.TotalNexusTime != "" {
+			fmt.Fprintf(&b, "  nexus_time=%s", e.TotalNexusTime)
+		}
+		fmt.Fprintf(&b, "  %s", e.Report)
+		if e.Reason != "" {
+			fmt.Fprintf(&b, "  %s", e.Reason)
+		}
+		b.WriteString("\n")
+	}
+	return b.String()
+}
+
+// Stats is the benchmark summary over recorded incidents. Every
+// number comes from incident reports on disk; nothing is estimated
+// or compared against an endpoint that was not measured.
+type Stats struct {
+	Incidents               int
+	Recovered               int
+	NexusCalls              int
+	TotalNexusTime          time.Duration
+	MedianRoundLatency      time.Duration
+	HasRoundLatency         bool
+	MedianDetectionRecovery time.Duration
+	HasDetectionRecovery    bool
+}
+
+// LoadStats parses the incident reports in dir. A missing or empty
+// dir yields zero stats, not an error.
+func LoadStats(dir string) (Stats, error) {
+	entries, err := scanReports(dir)
+	if err != nil {
+		return Stats{}, err
+	}
+	stats := Stats{Incidents: len(entries)}
+	var latencies, recoveries []time.Duration
+	for _, e := range entries {
+		if e.Recovered {
+			stats.Recovered++
+		}
+		stats.NexusCalls += e.NexusCalls
+		for _, d := range e.roundLatencies {
+			latencies = append(latencies, d)
+			stats.TotalNexusTime += d
+		}
+		if e.hasDetectionRecovery {
+			recoveries = append(recoveries, e.detectionToRecovery)
+		}
+	}
+	if len(latencies) > 0 {
+		stats.MedianRoundLatency = median(latencies)
+		stats.HasRoundLatency = true
+	}
+	if len(recoveries) > 0 {
+		stats.MedianDetectionRecovery = median(recoveries)
+		stats.HasDetectionRecovery = true
+	}
+	return stats, nil
+}
+
+func median(values []time.Duration) time.Duration {
+	sorted := append([]time.Duration{}, values...)
+	sort.Slice(sorted, func(a, b int) bool { return sorted[a] < sorted[b] })
+	mid := len(sorted) / 2
+	if len(sorted)%2 == 1 {
+		return sorted[mid]
+	}
+	return (sorted[mid-1] + sorted[mid]) / 2
+}
+
+// Markdown renders the stats as a markdown summary suitable for a
+// README or submission. Missing measurements say so instead of
+// printing a misleading zero.
+func (s Stats) Markdown(dir string) string {
+	var b strings.Builder
+	b.WriteString("## vigild incident stats\n\n")
+	if s.Incidents == 0 {
+		fmt.Fprintf(&b, "No incidents recorded in %s yet.\n", dir)
+		return b.String()
+	}
+	fmt.Fprintf(&b, "- Incidents: %d\n", s.Incidents)
+	fmt.Fprintf(&b, "- Recovered: %d of %d\n", s.Recovered, s.Incidents)
+	fmt.Fprintf(&b, "- Nexus calls: %d\n", s.NexusCalls)
+	fmt.Fprintf(&b, "- Total Nexus time: %s\n", s.TotalNexusTime.Round(time.Millisecond))
+	if s.HasRoundLatency {
+		fmt.Fprintf(&b, "- Median Nexus round latency: %s\n", s.MedianRoundLatency.Round(time.Millisecond))
+	} else {
+		b.WriteString("- Median Nexus round latency: not recorded\n")
+	}
+	if s.HasDetectionRecovery {
+		fmt.Fprintf(&b, "- Median detection to recovery: %s\n", s.MedianDetectionRecovery.Round(time.Millisecond))
+	} else {
+		b.WriteString("- Median detection to recovery: not recorded\n")
+	}
+	return b.String()
+}

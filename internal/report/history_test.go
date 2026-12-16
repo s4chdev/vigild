@@ -1,0 +1,187 @@
+package report
+
+import (
+	"encoding/json"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/s4chdev/vigild/internal/brain"
+	"github.com/s4chdev/vigild/internal/config"
+	"github.com/s4chdev/vigild/internal/watcher"
+)
+
+func saveIncident(t *testing.T, r *Reporter, at time.Time, reason string, recovered bool, latencies ...time.Duration) string {
+	t.Helper()
+	i := r.Start(watcher.Status{At: at, Reason: reason})
+	inv := &brain.Investigation{Plan: &brain.Plan{Diagnosis: "test", ServedModel: "model-a"}}
+	for _, d := range latencies {
+		inv.Rounds = append(inv.Rounds, brain.Round{Kind: "plan", ServedModel: "model-a", Latency: d})
+	}
+	i.AddInvestigation(inv)
+	i.Finish(recovered)
+	path, err := r.Save(i)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return path
+}
+
+func TestSaveCollisionProofAndIndex(t *testing.T) {
+	dir := t.TempDir()
+	r := New(&config.Config{ReportDir: dir})
+	at := time.Date(2026, 12, 16, 21, 0, 0, 123456789, time.UTC)
+	first := saveIncident(t, r, at, "first", true, 100*time.Millisecond)
+	second := saveIncident(t, r, at, "second", false, 200*time.Millisecond)
+	if first == second {
+		t.Fatalf("same-instant incidents collided on %s", first)
+	}
+	for _, path := range []string{first, second} {
+		if _, err := os.Stat(path); err != nil {
+			t.Errorf("report %s missing: %v", path, err)
+		}
+	}
+	data, err := os.ReadFile(filepath.Join(dir, IndexName))
+	if err != nil {
+		t.Fatal(err)
+	}
+	lines := strings.Split(strings.TrimSpace(string(data)), "\n")
+	if len(lines) != 2 {
+		t.Fatalf("index lines = %d, want 2:\n%s", len(lines), data)
+	}
+	var entry Entry
+	if err := json.Unmarshal([]byte(lines[0]), &entry); err != nil {
+		t.Fatal(err)
+	}
+	if entry.Reason != "first" || !entry.Recovered || entry.NexusCalls != 1 ||
+		entry.TotalNexusTime != "100ms" || entry.Report != filepath.Base(first) ||
+		entry.DetectionToRecovery == "" {
+		t.Errorf("index entry = %+v, want the first recovered incident with its recorded numbers", entry)
+	}
+}
+
+func TestSaveIndexFailureSurfacedReportKept(t *testing.T) {
+	dir := t.TempDir()
+	// A directory where index.jsonl should be makes the append fail.
+	if err := os.Mkdir(filepath.Join(dir, IndexName), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	r := New(&config.Config{ReportDir: dir})
+	i := r.Start(watcher.Status{At: time.Now(), Reason: "down"})
+	path, err := r.Save(i)
+	if err == nil {
+		t.Fatal("Save() error = nil, want the index failure surfaced")
+	}
+	if !strings.Contains(err.Error(), "appending incident index") {
+		t.Errorf("Save() error = %v, want it to name the index append", err)
+	}
+	if path == "" {
+		t.Fatal("Save() path is empty, want the saved report path")
+	}
+	if _, statErr := os.Stat(path); statErr != nil {
+		t.Errorf("report was lost when indexing failed: %v", statErr)
+	}
+}
+
+func TestLoadHistoryNewestFirstFromIndex(t *testing.T) {
+	dir := t.TempDir()
+	r := New(&config.Config{ReportDir: dir})
+	base := time.Date(2026, 12, 16, 20, 0, 0, 0, time.UTC)
+	saveIncident(t, r, base, "older", true, 100*time.Millisecond)
+	saveIncident(t, r, base.Add(time.Hour), "newer", false, 300*time.Millisecond)
+
+	entries, err := LoadHistory(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(entries) != 2 || entries[0].Reason != "newer" || entries[1].Reason != "older" {
+		t.Fatalf("history = %+v, want newer first", entries)
+	}
+	out := FormatHistory(entries)
+	if !strings.Contains(out, "not recovered") || !strings.Contains(out, "nexus_calls=1") {
+		t.Errorf("FormatHistory missing facts:\n%s", out)
+	}
+}
+
+func TestLoadHistoryFallsBackToReports(t *testing.T) {
+	dir := t.TempDir()
+	// Pre-index report, old em dash round format included: history
+	// must still read reports written before this batch.
+	old := "# Incident 2026-12-16T10:00:00Z\n\n" +
+		"- Detected: 2026-12-16T10:00:00Z\n- Reason: container stopped\n- Recovered: true\n" +
+		"- Detection to recovery: 4.2s\n\n## Nexus rounds\n\n" +
+		"- Round 1: final plan \u2014 served model model-a, latency 250ms\n" +
+		"\n- Total Nexus time: 250ms across 1 call(s)\n"
+	if err := os.WriteFile(filepath.Join(dir, "incident-20261216-100000.md"), []byte(old), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	entries, err := LoadHistory(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(entries) != 1 {
+		t.Fatalf("entries = %d, want 1 from fallback scan", len(entries))
+	}
+	e := entries[0]
+	if e.Reason != "container stopped" || !e.Recovered || e.NexusCalls != 1 ||
+		e.TotalNexusTime != "250ms" || e.DetectionToRecovery != "4.2s" {
+		t.Errorf("fallback entry = %+v, want facts parsed from the old report", e)
+	}
+}
+
+func TestHistoryAndStatsMissingOrEmptyDir(t *testing.T) {
+	for _, dir := range []string{filepath.Join(t.TempDir(), "does-not-exist"), t.TempDir()} {
+		entries, err := LoadHistory(dir)
+		if err != nil || len(entries) != 0 {
+			t.Errorf("LoadHistory(%s) = %v, %v; want empty, nil", dir, entries, err)
+		}
+		stats, err := LoadStats(dir)
+		if err != nil || stats.Incidents != 0 {
+			t.Errorf("LoadStats(%s) = %+v, %v; want zero, nil", dir, stats, err)
+		}
+		if md := stats.Markdown(dir); !strings.Contains(md, "No incidents recorded") {
+			t.Errorf("empty stats markdown = %q, want a plain no-incidents line", md)
+		}
+	}
+	if got := FormatHistory(nil); !strings.Contains(got, "No incidents") {
+		t.Errorf("FormatHistory(nil) = %q", got)
+	}
+}
+
+func TestLoadStatsFromReports(t *testing.T) {
+	dir := t.TempDir()
+	r := New(&config.Config{ReportDir: dir})
+	base := time.Now().Add(-time.Hour)
+	// Round latencies 100, 300, 200 ms: total 600ms, median 200ms.
+	saveIncident(t, r, base, "one", true, 100*time.Millisecond, 300*time.Millisecond)
+	saveIncident(t, r, base.Add(time.Minute), "two", false, 200*time.Millisecond)
+
+	stats, err := LoadStats(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if stats.Incidents != 2 || stats.Recovered != 1 || stats.NexusCalls != 3 {
+		t.Errorf("stats = %+v, want 2 incidents, 1 recovered, 3 calls", stats)
+	}
+	if stats.TotalNexusTime != 600*time.Millisecond {
+		t.Errorf("total Nexus time = %s, want 600ms", stats.TotalNexusTime)
+	}
+	if !stats.HasRoundLatency || stats.MedianRoundLatency != 200*time.Millisecond {
+		t.Errorf("median round latency = %s (recorded %v), want 200ms", stats.MedianRoundLatency, stats.HasRoundLatency)
+	}
+	if !stats.HasDetectionRecovery {
+		t.Error("median detection to recovery missing, want the recovered incident counted")
+	}
+	md := stats.Markdown(dir)
+	for _, want := range []string{
+		"- Incidents: 2", "- Recovered: 1 of 2", "- Nexus calls: 3",
+		"- Total Nexus time: 600ms", "- Median Nexus round latency: 200ms",
+		"- Median detection to recovery:",
+	} {
+		if !strings.Contains(md, want) {
+			t.Errorf("stats markdown missing %q:\n%s", want, md)
+		}
+	}
+}

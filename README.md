@@ -49,12 +49,17 @@ Verifier <--recovered?-- Executor <--approved plan (allowlist only)
    exactly from the allowlist. If recovery later fails, vigild
    **reinvestigates once** with fresh evidence plus what was already tried,
    so the model does not repeat a fix that failed.
-4. **Executor** (`internal/executor`) runs only literal allowlist matches,
-   only after explicit approval per command — approval is structural, there
-   is no config that turns it off. A prefix trick such as
-   `docker restart vigild-demo-app-evil` is blocked. The plan is a
-   sequence: if a command fails, is rejected, or is blocked, every later
-   command is aborted, so a failed config test can never be followed by a
+4. **Executor** (`internal/executor`) validates the whole plan before
+   anything runs, including in dry-run: every command must be a literal
+   allowlist match (a prefix trick such as
+   `docker restart vigild-demo-app-evil` invalidates the plan), the plan
+   must not be empty, an Nginx reload requires an earlier `nginx -t` in
+   the same plan, and a config restore must come before the test/reload
+   sequence. An invalid plan runs nothing at all, not even its valid
+   prefix. Valid plans run only after explicit approval per command:
+   approval is structural, there is no config that turns it off. The plan
+   is a sequence: if a command fails or is rejected, every later command
+   is aborted, so a failed config test can never be followed by a
    reload. Dry-run mode shows the plan and executes nothing.
 5. **Verifier** (`internal/verifier`) re-checks full health, HTTP plus the
    in-container config test, for up to 30 seconds after a fix.
@@ -62,7 +67,17 @@ Verifier <--recovered?-- Executor <--approved plan (allowlist only)
    timestamped timeline, every Nexus round with the model that served it
    and its latency, detection-to-recovery duration when recovery is
    verified, ranked root causes, actions taken/skipped/aborted, any retry
-   after failed recovery, and the evidence.
+   after failed recovery, and the evidence. Report filenames carry
+   nanosecond timestamps so incidents never overwrite each other, and
+   each incident also appends one JSON line to `index.jsonl` in the
+   report dir for persistent history.
+7. **Dashboard** (`internal/dashboard`, opt-in with
+   `--dashboard 127.0.0.1:8787`) is a read-only live view: status,
+   timeline, Nexus rounds with served model and latency, ranked
+   hypotheses, plan and per-command results, and recovery state,
+   streamed over SSE. It binds loopback only (non-loopback addresses are
+   rejected), serves GET only, and has no endpoint that can execute,
+   approve, or mutate anything. Approval stays in the terminal.
 
 A 60 second cooldown between diagnosis attempts stops the loop from
 spamming Nexus on every poll while a service stays down.
@@ -87,9 +102,15 @@ touch them. See [SAFETY.md](SAFETY.md) for the full rules. In short:
 - **Approval always on.** No auto-execute mode, and the config loader
   rejects `require_approval: false` instead of honouring it. Each command
   needs a `y`, and rejecting a step aborts the rest of the plan.
-- **Fail closed.** If an approved command fails or is blocked, every later
-  command in the plan is aborted. A failed `nginx -t` is never followed by
-  a reload.
+- **Fail closed.** The whole plan is validated before anything runs:
+  allowlist, non-empty, reload only after a config test in the same plan,
+  restore before test/reload. An invalid plan runs nothing. Mid-plan, if
+  an approved command fails or is rejected, every later command is
+  aborted. A failed `nginx -t` is never followed by a reload.
+- **Dashboard is read-only and loopback-only.** `--dashboard` rejects
+  non-loopback bind addresses, answers GET only (anything else is 405),
+  and exposes no execute, approve, or mutate endpoint. It shows incident
+  state, never raw evidence logs, and approval remains terminal-only.
 - **Dry-run first** on any new machine or config change.
 - **Secrets stay out.** The Fireworks key comes from the environment only.
   Evidence, probe output, and prior command output are scrubbed for
@@ -106,7 +127,7 @@ Two ways, both on Nexus Auto with open weights only:
   endpoint (`https://api.fireworks.ai/inference/v1/chat/completions`) with
   model `auto`. With only a Fireworks key, Auto stays on Fireworks-hosted
   open models. An incident is no longer one call: the brain runs an
-  iterative loop — diagnose, request missing evidence via read-only probes,
+  iterative loop: diagnose, request missing evidence via read-only probes,
   rank candidate root causes, produce a plan, and reinvestigate once if
   recovery fails. That is up to 5 Nexus calls per incident, so inference
   latency compounds directly into downtime. Every incident report records
@@ -160,10 +181,31 @@ go build -o vigild ./cmd/vigild
 ./scripts/break-nginx.sh         # second terminal, approve each command
 ```
 
-Incident reports land in `./incidents/`.
+Incident reports land in `./incidents/`, with one JSON line per incident
+in `./incidents/index.jsonl`.
+
+Optional live view and recorded history:
+
+```bash
+# Read-only dashboard (loopback only). Approval stays in this terminal.
+./vigild --config vigild.yaml --dashboard 127.0.0.1:8787
+# then open http://127.0.0.1:8787/
+
+# Benchmark summary from the recorded incident reports: incidents,
+# recovered count, Nexus calls, total and median round latency,
+# median detection to recovery. Recorded numbers only.
+./vigild stats --config vigild.yaml        # or: ./vigild stats --dir ./incidents
+
+# Incident history, newest first (index.jsonl, with a fallback scan
+# of incident reports for older report dirs).
+./vigild history --config vigild.yaml      # or: ./vigild history --dir ./incidents
+```
 
 ## Status
 
-Buildathon build in progress, December 16 to 20, 2026. Core loop verified
-live in dry-run: Nexus identified `vigild-demo-app` and proposed exactly
-`docker start vigild-demo-app` with zero blocked commands.
+Buildathon build in progress, December 16 to 20, 2026. Both demo heals
+were verified live with approved execution on December 16, 2026: the
+Docker container crash (detected, diagnosed, approved
+`docker start vigild-demo-app`, recovery verified) and the in-container
+Nginx bad config (HTTP stayed 200, the in-container config test caught
+it, approved restore, test, reload, full health verified).

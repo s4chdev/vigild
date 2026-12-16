@@ -11,6 +11,7 @@ import (
 	"github.com/s4chdev/vigild/internal/brain"
 	"github.com/s4chdev/vigild/internal/collector"
 	"github.com/s4chdev/vigild/internal/config"
+	"github.com/s4chdev/vigild/internal/dashboard"
 	"github.com/s4chdev/vigild/internal/executor"
 	"github.com/s4chdev/vigild/internal/report"
 	"github.com/s4chdev/vigild/internal/watcher"
@@ -76,14 +77,7 @@ func TestRunOncePreviewsUnhealthyPlan(t *testing.T) {
 	if checks != 1 || investigations != 1 {
 		t.Errorf("health checks = %d and investigations = %d, want one each", checks, investigations)
 	}
-	entries, err := os.ReadDir(cfg.ReportDir)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if len(entries) != 1 {
-		t.Fatalf("reports = %d, want 1", len(entries))
-	}
-	body, err := os.ReadFile(filepath.Join(cfg.ReportDir, entries[0].Name()))
+	body, err := os.ReadFile(onlyReport(t, cfg.ReportDir))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -145,14 +139,7 @@ func TestReinvestigatesOnceWhenRecoveryFails(t *testing.T) {
 		t.Errorf("prior actions = %+v, want the first plan's outcome", reinvestigated.Actions)
 	}
 
-	entries, err := os.ReadDir(cfg.ReportDir)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if len(entries) != 1 {
-		t.Fatalf("reports = %d, want 1", len(entries))
-	}
-	body, err := os.ReadFile(filepath.Join(cfg.ReportDir, entries[0].Name()))
+	body, err := os.ReadFile(onlyReport(t, cfg.ReportDir))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -188,5 +175,68 @@ func TestNoReinvestigationWhenRecoverySucceeds(t *testing.T) {
 	}
 	if err := a.handleFailure(downStatus(), false); err != nil {
 		t.Fatal(err)
+	}
+}
+
+// onlyReport returns the single incident report in dir, ignoring the
+// history index that Save also writes.
+func onlyReport(t *testing.T, dir string) string {
+	t.Helper()
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var reports []string
+	for _, e := range entries {
+		if strings.HasSuffix(e.Name(), ".md") {
+			reports = append(reports, filepath.Join(dir, e.Name()))
+		}
+	}
+	if len(reports) != 1 {
+		t.Fatalf("reports = %d, want 1 (entries: %v)", len(reports), entries)
+	}
+	return reports[0]
+}
+
+type recordingPublisher struct{ events []dashboard.Event }
+
+func (r *recordingPublisher) Publish(ev dashboard.Event) { r.events = append(r.events, ev) }
+
+func TestHandleFailurePublishesDashboardEvents(t *testing.T) {
+	cfg := &config.Config{DryRun: true, Allowlist: []string{demoStart}, ReportDir: t.TempDir()}
+	pub := &recordingPublisher{}
+	a := agent{
+		publisher: pub,
+		check:     func() watcher.Status { return downStatus() },
+		collect:   func(watcher.Status) collector.Evidence { return collector.Evidence{Reason: "down"} },
+		probe:     func(string) string { return "" },
+		investigate: func(collector.Evidence, brain.ProbeRunner) (*brain.Investigation, error) {
+			inv := investigation("container stopped", demoStart)
+			inv.Plan.Hypotheses = []string{"container stopped", "host rebooted"}
+			inv.Rounds[0].Latency = 120 * time.Millisecond
+			return inv, nil
+		},
+		execute:  executor.New(cfg).Execute,
+		verify:   func() bool { return true },
+		reporter: report.New(cfg),
+	}
+	if err := a.handleFailure(downStatus(), false); err != nil {
+		t.Fatal(err)
+	}
+	var types []string
+	for _, ev := range pub.events {
+		types = append(types, ev.Type)
+	}
+	want := "failure_detected,evidence_collected,investigation,results,recovery,report_saved"
+	if strings.Join(types, ",") != want {
+		t.Errorf("published events = %v, want %s", types, want)
+	}
+	inv := pub.events[2]
+	if inv.Diagnosis != "container stopped" || len(inv.Hypotheses) != 2 ||
+		len(inv.Commands) != 1 || len(inv.Rounds) != 1 || inv.Rounds[0].LatencyMs != 120 {
+		t.Errorf("investigation event = %+v, want diagnosis, hypotheses, plan, and round latency", inv)
+	}
+	if pub.events[4].Recovered == nil || !*pub.events[4].Recovered {
+		t.Errorf("recovery event = %+v, want recovered=true", pub.events[4])
 	}
 }

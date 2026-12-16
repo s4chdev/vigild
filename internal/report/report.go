@@ -133,9 +133,9 @@ func (r *Reporter) Save(i *Incident) (string, error) {
 	if i.Recovered && !i.verifiedAt.IsZero() {
 		fmt.Fprintf(&b, "- Detection to recovery: %s\n", i.verifiedAt.Sub(i.StartedAt).Round(time.Millisecond))
 	}
-	fmt.Fprintf(&b, "\n## Timeline\n\n- %s — Failure detected\n", i.StartedAt.Format(time.RFC3339Nano))
+	fmt.Fprintf(&b, "\n## Timeline\n\n- %s: Failure detected\n", i.StartedAt.Format(time.RFC3339Nano))
 	for _, event := range i.timeline {
-		fmt.Fprintf(&b, "- %s — %s\n", event.at.Format(time.RFC3339Nano), event.description)
+		fmt.Fprintf(&b, "- %s: %s\n", event.at.Format(time.RFC3339Nano), event.description)
 	}
 	b.WriteString("\n")
 	if i.Err != nil {
@@ -154,10 +154,33 @@ func (r *Reporter) Save(i *Incident) (string, error) {
 	if err := os.MkdirAll(r.cfg.ReportDir, 0o755); err != nil {
 		return "", fmt.Errorf("create report dir %s: %w", r.cfg.ReportDir, err)
 	}
-	path := filepath.Join(r.cfg.ReportDir,
-		"incident-"+i.StartedAt.Format("20060102-150405")+".md")
-	if err := os.WriteFile(path, []byte(b.String()), 0o644); err != nil {
-		return path, fmt.Errorf("write incident report %s: %w", path, err)
+	// Nanosecond timestamp plus exclusive create: two incidents in
+	// the same second, or even the same instant, never overwrite
+	// each other's report.
+	base := "incident-" + i.StartedAt.Format("20060102-150405.000000000")
+	path := filepath.Join(r.cfg.ReportDir, base+".md")
+	for n := 2; ; n++ {
+		f, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o644)
+		if os.IsExist(err) {
+			path = filepath.Join(r.cfg.ReportDir, fmt.Sprintf("%s-%d.md", base, n))
+			continue
+		}
+		if err != nil {
+			return path, fmt.Errorf("write incident report %s: %w", path, err)
+		}
+		if _, err := f.WriteString(b.String()); err != nil {
+			f.Close()
+			return path, fmt.Errorf("write incident report %s: %w", path, err)
+		}
+		if err := f.Close(); err != nil {
+			return path, fmt.Errorf("write incident report %s: %w", path, err)
+		}
+		break
+	}
+	// The report is saved; the index append must not fail silently,
+	// but it also must not lose the report. Return both facts.
+	if err := appendIndex(r.cfg.ReportDir, i, path); err != nil {
+		return path, fmt.Errorf("report saved to %s but appending incident index failed: %w", path, err)
 	}
 	return path, nil
 }
@@ -207,10 +230,10 @@ func writeRounds(b *strings.Builder, rounds []brain.Round) {
 		if r.Kind == "evidence" {
 			desc = "evidence request: " + strings.Join(r.Requested, ", ")
 			if r.Hypothesis != "" {
-				desc += " — hypothesis: " + r.Hypothesis
+				desc += "; hypothesis: " + r.Hypothesis
 			}
 		}
-		fmt.Fprintf(b, "- Round %d: %s — served model %s, latency %s\n",
+		fmt.Fprintf(b, "- Round %d: %s; served model %s, latency %s\n",
 			n+1, desc, model, r.Latency.Round(time.Millisecond))
 		total += r.Latency
 	}

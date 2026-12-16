@@ -20,10 +20,14 @@ Sachdev's VPSs run multiple real apps. vigild must never touch them.
 4. **Approval always on** for shared machines. No auto-execute mode. This
    is structural: the config loader rejects `require_approval: false`
    with an error, and the executor asks per command unconditionally.
-5. **Fail closed mid-plan.** If a command fails, is rejected, or is
-   blocked, the executor aborts every later command in the plan. Steps
-   that depend on a failed prerequisite (reload after a failed `nginx
-   -t`) must never run.
+5. **Fail closed before and during the plan.** The executor validates
+   the whole plan before anything runs, dry-run included: every command
+   exact-allowlisted, plan non-empty, Nginx reload only after an
+   `nginx -t` in the same plan, config restore before the test/reload
+   sequence. An invalid plan runs nothing, not even its valid prefix.
+   Mid-plan, if a command fails or is rejected, every later command is
+   aborted. Steps that depend on a failed prerequisite (reload after a
+   failed `nginx -t`) must never run.
 6. **Investigation probes are read-only and hardcoded.** During the
    multi-round investigation the model may request evidence by probe id
    from a fixed list (deeper logs, container state, nginx test, df,
@@ -40,3 +44,9 @@ Sachdev's VPSs run multiple real apps. vigild must never touch them.
 10. **Blast radius check before recording.** List what else runs on the
     box, confirm demo port and container name collide with nothing,
     confirm health URL points at the demo app only.
+11. **Dashboard is display only.** The optional `--dashboard` view binds
+    loopback only (non-loopback addresses are rejected at startup),
+    answers GET only, and has no endpoint that executes, approves, or
+    mutates anything. There is no web approval: approval stays in the
+    terminal. The dashboard shows incident state and Nexus rounds, never
+    raw evidence logs.

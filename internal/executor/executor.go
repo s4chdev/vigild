@@ -37,8 +37,83 @@ func New(cfg *config.Config) *Executor {
 	}
 }
 
+// Validate checks the whole plan before anything runs, including in
+// dry-run. A plan that is partly valid must not partly execute: if a
+// later command is blocked or the ordering is unsafe, the earlier
+// commands must not have run either. Returns "" for a valid plan,
+// otherwise the reason it was rejected.
+func (e *Executor) Validate(plan *brain.Plan) string {
+	if plan == nil || len(plan.Commands) == 0 {
+		return "plan has no commands"
+	}
+	for _, cmd := range plan.Commands {
+		if !e.allowed(cmd) {
+			return "command not on allowlist: " + cmd
+		}
+	}
+	seenTest, seenReload := false, false
+	for _, cmd := range plan.Commands {
+		switch {
+		case isNginxReload(cmd):
+			if !seenTest {
+				return "nginx reload without an earlier nginx -t in the same plan: " + cmd
+			}
+			seenReload = true
+		case isNginxTest(cmd):
+			seenTest = true
+		case isConfigRestore(cmd):
+			if seenTest || seenReload {
+				return "config restore must come before the nginx test/reload sequence: " + cmd
+			}
+		}
+	}
+	return ""
+}
+
+// isNginxTest reports whether the command tests the nginx config,
+// e.g. "docker exec vigild-demo-app nginx -t".
+func isNginxTest(cmd string) bool {
+	fields := strings.Fields(cmd)
+	for i, f := range fields {
+		if f == "nginx" && i+1 < len(fields) && fields[i+1] == "-t" {
+			return true
+		}
+	}
+	return false
+}
+
+// isNginxReload reports whether the command reloads nginx,
+// e.g. "docker exec vigild-demo-app nginx -s reload".
+func isNginxReload(cmd string) bool {
+	fields := strings.Fields(cmd)
+	for i, f := range fields {
+		if f != "nginx" {
+			continue
+		}
+		for _, arg := range fields[i+1:] {
+			if arg == "reload" {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// isConfigRestore reports whether the command copies a config file,
+// e.g. restoring the backup over the live config with cp. A restore
+// after the test or reload would put an untested config live.
+func isConfigRestore(cmd string) bool {
+	for _, f := range strings.Fields(cmd) {
+		if f == "cp" {
+			return true
+		}
+	}
+	return false
+}
+
 // Execute runs allowlisted commands from the plan, after approval.
-// Anything not on the allowlist is blocked and explained.
+// The whole plan is validated first (see Validate): an invalid plan
+// runs nothing at all, not even its valid prefix.
 //
 // The plan is a sequence, not a menu. If a command fails, is rejected,
 // or is blocked, every later command is aborted: it was conditioned on
@@ -46,6 +121,16 @@ func New(cfg *config.Config) *Executor {
 // `nginx -t` must never be followed by a reload. Only dry-run steps
 // abort nothing, because nothing ran.
 func (e *Executor) Execute(plan *brain.Plan) []Result {
+	if reason := e.Validate(plan); reason != "" {
+		fmt.Printf("vigild: PLAN INVALID (%s): no commands will run\n", reason)
+		results := []Result{}
+		if plan != nil {
+			for _, cmd := range plan.Commands {
+				results = append(results, Result{Command: cmd, Skipped: "plan invalid: " + reason})
+			}
+		}
+		return results
+	}
 	var results []Result
 	var aborted string
 	for i, cmd := range plan.Commands {

@@ -8,23 +8,35 @@ import (
 )
 
 type Verifier struct {
-	watcher *watcher.Watcher
+	// check reports full health. Injectable for tests; in production
+	// it is the watcher's Check, which includes the in-container
+	// nginx config test, not HTTP alone.
+	check    func() watcher.Status
+	interval time.Duration
+	timeout  time.Duration
 }
 
 func New(cfg *config.Config) *Verifier {
-	return &Verifier{watcher: watcher.New(cfg)}
+	return &Verifier{
+		check:    watcher.New(cfg).Check,
+		interval: 2 * time.Second,
+		timeout:  30 * time.Second,
+	}
 }
 
-// Verify polls full health for up to 30 seconds after a fix. Full health
-// includes the docker-nginx config test, not just HTTP: after a bad-config
-// break HTTP never went down, so HTTP alone would call anything recovered.
+// Verify polls full health for up to the timeout after a fix. Full
+// health includes the docker-nginx config test, not just HTTP: after
+// a bad-config break HTTP never went down, so HTTP alone would call
+// anything recovered.
 func (v *Verifier) Verify() bool {
-	deadline := time.Now().Add(30 * time.Second)
-	for time.Now().Before(deadline) {
-		if v.watcher.Check().Healthy {
+	deadline := time.Now().Add(v.timeout)
+	for {
+		if v.check().Healthy {
 			return true
 		}
-		time.Sleep(2 * time.Second)
+		if !time.Now().Add(v.interval).Before(deadline) {
+			return false
+		}
+		time.Sleep(v.interval)
 	}
-	return false
 }

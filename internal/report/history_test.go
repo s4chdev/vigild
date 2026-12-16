@@ -232,3 +232,48 @@ func TestPreRoundsReportCountsServedModelCalls(t *testing.T) {
 		t.Errorf("stats markdown must qualify the call count:\n%s", md)
 	}
 }
+
+func TestStatsSeparatesDryRunPreviews(t *testing.T) {
+	dir := t.TempDir()
+	reports := map[string]string{
+		// Earlier Nginx dry run: served-model line, actions skipped.
+		"incident-20261216-090000.md": "- Detected: 2026-12-16T09:00:00Z\n- Reason: nginx config test failed\n- Recovered: false\n\n" +
+			"- Nexus served model: model-a\n\n## Actions\n\n- `docker exec vigild-demo-app nginx -t` (skipped: dry-run)\n",
+		"incident-20261216-094604.md": "- Detected: 2026-12-16T09:46:04Z\n- Reason: nginx config test failed\n- Recovered: true\n" +
+			"- Detection to recovery: 12s\n\n- Nexus served model: model-a\n",
+		"incident-20261216-094659.md": "- Detected: 2026-12-16T09:46:59Z\n- Reason: health check failed\n- Recovered: true\n" +
+			"- Detection to recovery: 9s\n\n- Nexus served model: model-a\n",
+	}
+	for name, body := range reports {
+		if err := os.WriteFile(filepath.Join(dir, name), []byte(body), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	r := New(&config.Config{ReportDir: dir})
+	saveIncident(t, r, time.Date(2026, 12, 16, 21, 30, 0, 0, time.UTC), "dashboard heal", true, 2*time.Second, 2559*time.Millisecond)
+
+	stats, err := LoadStats(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if stats.Incidents != 3 || stats.DryRuns != 1 || stats.Recovered != 3 {
+		t.Errorf("stats = %+v, want 3 incidents, 1 dry-run preview, 3 recovered", stats)
+	}
+	if stats.NexusCalls != 5 || stats.CallsWithLatency != 2 || stats.TotalNexusTime != 4559*time.Millisecond {
+		t.Errorf("calls = %d (%d timed), time %s; want 5 (2 timed), 4.559s",
+			stats.NexusCalls, stats.CallsWithLatency, stats.TotalNexusTime)
+	}
+	md := stats.Markdown(dir)
+	for _, want := range []string{"- Incidents: 3", "- Dry-run previews: 1", "- Recovered: 3 of 3"} {
+		if !strings.Contains(md, want) {
+			t.Errorf("stats markdown missing %q:\n%s", want, md)
+		}
+	}
+	entries, err := LoadHistory(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if out := FormatHistory(entries); !strings.Contains(out, "dry-run preview") {
+		t.Errorf("history must label the preview, not call it unrecovered:\n%s", out)
+	}
+}

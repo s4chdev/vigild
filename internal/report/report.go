@@ -21,6 +21,7 @@ type Incident struct {
 	Plan      *brain.Plan
 	Results   []executor.Result
 	Recovered bool
+	DryRun    bool // plan preview only, nothing executed
 	Err       error
 
 	// Investigation records the multi-round Nexus diagnosis; Retry is
@@ -47,7 +48,7 @@ type Reporter struct{ cfg *config.Config }
 func New(cfg *config.Config) *Reporter { return &Reporter{cfg: cfg} }
 
 func (r *Reporter) Start(status watcher.Status) *Incident {
-	return &Incident{StartedAt: status.At, Reason: status.Reason}
+	return &Incident{StartedAt: status.At, Reason: status.Reason, DryRun: r.cfg.DryRun}
 }
 
 func (i *Incident) AddEvidence(ev collector.Evidence) {
@@ -130,6 +131,9 @@ func (r *Reporter) Save(i *Incident) (string, error) {
 	fmt.Fprintf(&b, "# Incident %s\n\n", i.StartedAt.Format(time.RFC3339))
 	fmt.Fprintf(&b, "- Detected: %s\n- Reason: %s\n- Recovered: %v\n",
 		i.StartedAt.Format(time.RFC3339Nano), i.Reason, i.Recovered)
+	if i.DryRun {
+		b.WriteString("- Dry run: true (plan preview, nothing executed)\n")
+	}
 	if i.Recovered && !i.verifiedAt.IsZero() {
 		fmt.Fprintf(&b, "- Detection to recovery: %s\n", i.verifiedAt.Sub(i.StartedAt).Round(time.Millisecond))
 	}

@@ -23,6 +23,7 @@ type Entry struct {
 	StartedAt            time.Time `json:"started_at"`
 	Reason               string    `json:"reason"`
 	Recovered            bool      `json:"recovered"`
+	DryRun               bool      `json:"dry_run,omitempty"`
 	Report               string    `json:"report"` // filename inside the report dir
 	NexusCalls           int       `json:"nexus_calls"`
 	TotalNexusTime       string    `json:"total_nexus_time,omitempty"`      // Go duration, e.g. "300ms"
@@ -45,6 +46,7 @@ func appendIndex(dir string, i *Incident, reportPath string) error {
 		StartedAt:      i.StartedAt,
 		Reason:         i.Reason,
 		Recovered:      i.Recovered,
+		DryRun:         i.DryRun,
 		Report:         filepath.Base(reportPath),
 		NexusCalls:     len(rounds),
 		TotalNexusTime: total.Round(time.Millisecond).String(),
@@ -151,6 +153,9 @@ var (
 	// only one served-model line per diagnosis. That line is proof a
 	// Nexus call happened, just without a recorded latency.
 	servedModelRe = regexp.MustCompile(`(?m)^- Nexus served model: (\S+)\s*$`)
+	// New reports carry an explicit dry-run header; older previews
+	// only show it in the skipped actions.
+	dryRunRe = regexp.MustCompile(`(?m)^- Dry run: true|\(skipped: dry-run\)`)
 )
 
 // parseReport extracts the recorded facts from one incident report.
@@ -179,6 +184,7 @@ func parseReport(name, body string) Entry {
 	if m := recoveredRe.FindStringSubmatch(body); m != nil {
 		entry.Recovered = m[1] == "true"
 	}
+	entry.DryRun = dryRunRe.MatchString(body)
 	if m := detectionRe.FindStringSubmatch(body); m != nil {
 		if d, err := time.ParseDuration(m[1]); err == nil {
 			entry.DetectionToRecovery = m[1]
@@ -225,7 +231,9 @@ func FormatHistory(entries []Entry) string {
 	var b strings.Builder
 	for _, e := range entries {
 		recovered := "not recovered"
-		if e.Recovered {
+		if e.DryRun {
+			recovered = "dry-run preview"
+		} else if e.Recovered {
 			recovered = "recovered"
 			if e.DetectionToRecovery != "" {
 				recovered += " in " + e.DetectionToRecovery
@@ -250,7 +258,8 @@ func FormatHistory(entries []Entry) string {
 // number comes from incident reports on disk; nothing is estimated
 // or compared against an endpoint that was not measured.
 type Stats struct {
-	Incidents               int
+	Incidents               int // real incidents, dry-run previews excluded
+	DryRuns                 int
 	Recovered               int
 	NexusCalls              int
 	CallsWithLatency        int // subset of NexusCalls with a recorded latency
@@ -268,11 +277,16 @@ func LoadStats(dir string) (Stats, error) {
 	if err != nil {
 		return Stats{}, err
 	}
-	stats := Stats{Incidents: len(entries)}
+	var stats Stats
 	var latencies, recoveries []time.Duration
 	for _, e := range entries {
-		if e.Recovered {
-			stats.Recovered++
+		if e.DryRun {
+			stats.DryRuns++
+		} else {
+			stats.Incidents++
+			if e.Recovered {
+				stats.Recovered++
+			}
 		}
 		stats.NexusCalls += e.NexusCalls
 		stats.CallsWithLatency += len(e.roundLatencies)
@@ -311,11 +325,14 @@ func median(values []time.Duration) time.Duration {
 func (s Stats) Markdown(dir string) string {
 	var b strings.Builder
 	b.WriteString("## vigild incident stats\n\n")
-	if s.Incidents == 0 {
+	if s.Incidents == 0 && s.DryRuns == 0 {
 		fmt.Fprintf(&b, "No incidents recorded in %s yet.\n", dir)
 		return b.String()
 	}
 	fmt.Fprintf(&b, "- Incidents: %d\n", s.Incidents)
+	if s.DryRuns > 0 {
+		fmt.Fprintf(&b, "- Dry-run previews: %d (plan only, nothing executed, not counted above)\n", s.DryRuns)
+	}
 	fmt.Fprintf(&b, "- Recovered: %d of %d\n", s.Recovered, s.Incidents)
 	if s.CallsWithLatency < s.NexusCalls {
 		fmt.Fprintf(&b, "- Nexus calls: %d (%d with recorded latency, earlier reports recorded the served model only)\n",

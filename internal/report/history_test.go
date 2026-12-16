@@ -177,11 +177,58 @@ func TestLoadStatsFromReports(t *testing.T) {
 	md := stats.Markdown(dir)
 	for _, want := range []string{
 		"- Incidents: 2", "- Recovered: 1 of 2", "- Nexus calls: 3",
-		"- Total Nexus time: 600ms", "- Median Nexus round latency: 200ms",
+		"- Total recorded Nexus time: 600ms", "- Median Nexus round latency: 200ms",
 		"- Median detection to recovery:",
 	} {
 		if !strings.Contains(md, want) {
 			t.Errorf("stats markdown missing %q:\n%s", want, md)
 		}
+	}
+}
+
+func TestPreRoundsReportCountsServedModelCalls(t *testing.T) {
+	dir := t.TempDir()
+	// Report from before per-round recording: no round lines, only a
+	// served-model line. The call happened, latency was not recorded,
+	// so stats must count the call without inventing a latency.
+	old := "# Incident 2026-12-16T09:46:04Z\n\n" +
+		"- Detected: 2026-12-16T09:46:04Z\n- Reason: nginx config test failed\n- Recovered: true\n" +
+		"- Detection to recovery: 12s\n\n## Diagnosis\n\nBad config (confidence: high)\n\n" +
+		"- Nexus served model: deepseek-v4p1-flash-1214-ultrafast\n"
+	if err := os.WriteFile(filepath.Join(dir, "incident-20261216-094604.md"), []byte(old), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	// A newer indexed incident must not hide the pre-index one.
+	r := New(&config.Config{ReportDir: dir})
+	saveIncident(t, r, time.Date(2026, 12, 16, 21, 30, 0, 0, time.UTC), "newer", true, 2*time.Second, 2559*time.Millisecond)
+
+	entries, err := LoadHistory(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(entries) != 2 {
+		t.Fatalf("history entries = %d, want pre-index and indexed incidents merged", len(entries))
+	}
+	oldEntry := entries[1]
+	if oldEntry.NexusCalls != 1 || oldEntry.TotalNexusTime != "" {
+		t.Errorf("pre-rounds entry = %+v, want 1 call with no recorded time", oldEntry)
+	}
+	if out := FormatHistory(entries); !strings.Contains(out, "nexus_time=not recorded") {
+		t.Errorf("history must say latency was not recorded, not imply zero:\n%s", out)
+	}
+
+	stats, err := LoadStats(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if stats.NexusCalls != 3 || stats.CallsWithLatency != 2 {
+		t.Errorf("stats calls = %d (%d with latency), want 3 (2 with latency)", stats.NexusCalls, stats.CallsWithLatency)
+	}
+	if stats.TotalNexusTime != 4559*time.Millisecond {
+		t.Errorf("total recorded Nexus time = %s, want 4.559s from the timed rounds only", stats.TotalNexusTime)
+	}
+	md := stats.Markdown(dir)
+	if !strings.Contains(md, "- Nexus calls: 3 (2 with recorded latency") {
+		t.Errorf("stats markdown must qualify the call count:\n%s", md)
 	}
 }

@@ -68,14 +68,19 @@ func appendIndex(dir string, i *Incident, reportPath string) error {
 }
 
 // LoadHistory returns incident history newest first. It reads
-// index.jsonl when present and falls back to scanning incident-*.md
-// reports for report dirs created before the index existed. A
+// index.jsonl when present and merges in any incident-*.md reports
+// the index does not know about, so incidents recorded before the
+// index existed do not vanish from history once indexing starts. A
 // missing or empty dir is not an error: it returns no entries.
 func LoadHistory(dir string) ([]Entry, error) {
 	indexPath := filepath.Join(dir, IndexName)
 	data, err := os.ReadFile(indexPath)
+	if err != nil && !os.IsNotExist(err) {
+		return nil, err
+	}
+	var entries []Entry
+	indexed := map[string]bool{}
 	if err == nil {
-		var entries []Entry
 		for n, line := range strings.Split(string(data), "\n") {
 			if strings.TrimSpace(line) == "" {
 				continue
@@ -86,14 +91,20 @@ func LoadHistory(dir string) ([]Entry, error) {
 			}
 			entry.fillDurations()
 			entries = append(entries, entry)
+			indexed[entry.Report] = true
 		}
-		sortNewestFirst(entries)
-		return entries, nil
 	}
-	if !os.IsNotExist(err) {
+	scanned, err := scanReports(dir)
+	if err != nil {
 		return nil, err
 	}
-	return scanReports(dir)
+	for _, entry := range scanned {
+		if !indexed[entry.Report] {
+			entries = append(entries, entry)
+		}
+	}
+	sortNewestFirst(entries)
+	return entries, nil
 }
 
 func (e *Entry) fillDurations() {
@@ -136,6 +147,10 @@ var (
 	detectionRe = regexp.MustCompile(`(?m)^- Detection to recovery: (\S+)`)
 	roundRe     = regexp.MustCompile(`(?m)^- Round \d+: .*latency (\S+)\s*$`)
 	totalRe     = regexp.MustCompile(`(?m)^- Total Nexus time: (\S+) across (\d+) call`)
+	// Reports written before per-round recording have no round lines,
+	// only one served-model line per diagnosis. That line is proof a
+	// Nexus call happened, just without a recorded latency.
+	servedModelRe = regexp.MustCompile(`(?m)^- Nexus served model: (\S+)\s*$`)
 )
 
 // parseReport extracts the recorded facts from one incident report.
@@ -185,6 +200,13 @@ func parseReport(name, body string) Entry {
 			}
 		}
 	}
+	if entry.NexusCalls == 0 {
+		for _, m := range servedModelRe.FindAllStringSubmatch(body, -1) {
+			if m[1] != "unavailable" {
+				entry.NexusCalls++
+			}
+		}
+	}
 	if entry.TotalNexusTime == "" && len(entry.roundLatencies) > 0 {
 		var total time.Duration
 		for _, d := range entry.roundLatencies {
@@ -212,6 +234,8 @@ func FormatHistory(entries []Entry) string {
 		fmt.Fprintf(&b, "%s  %s  nexus_calls=%d", e.StartedAt.Format(time.RFC3339), recovered, e.NexusCalls)
 		if e.TotalNexusTime != "" {
 			fmt.Fprintf(&b, "  nexus_time=%s", e.TotalNexusTime)
+		} else if e.NexusCalls > 0 {
+			b.WriteString("  nexus_time=not recorded")
 		}
 		fmt.Fprintf(&b, "  %s", e.Report)
 		if e.Reason != "" {
@@ -229,6 +253,7 @@ type Stats struct {
 	Incidents               int
 	Recovered               int
 	NexusCalls              int
+	CallsWithLatency        int // subset of NexusCalls with a recorded latency
 	TotalNexusTime          time.Duration
 	MedianRoundLatency      time.Duration
 	HasRoundLatency         bool
@@ -250,6 +275,7 @@ func LoadStats(dir string) (Stats, error) {
 			stats.Recovered++
 		}
 		stats.NexusCalls += e.NexusCalls
+		stats.CallsWithLatency += len(e.roundLatencies)
 		for _, d := range e.roundLatencies {
 			latencies = append(latencies, d)
 			stats.TotalNexusTime += d
@@ -291,8 +317,13 @@ func (s Stats) Markdown(dir string) string {
 	}
 	fmt.Fprintf(&b, "- Incidents: %d\n", s.Incidents)
 	fmt.Fprintf(&b, "- Recovered: %d of %d\n", s.Recovered, s.Incidents)
-	fmt.Fprintf(&b, "- Nexus calls: %d\n", s.NexusCalls)
-	fmt.Fprintf(&b, "- Total Nexus time: %s\n", s.TotalNexusTime.Round(time.Millisecond))
+	if s.CallsWithLatency < s.NexusCalls {
+		fmt.Fprintf(&b, "- Nexus calls: %d (%d with recorded latency, earlier reports recorded the served model only)\n",
+			s.NexusCalls, s.CallsWithLatency)
+	} else {
+		fmt.Fprintf(&b, "- Nexus calls: %d\n", s.NexusCalls)
+	}
+	fmt.Fprintf(&b, "- Total recorded Nexus time: %s\n", s.TotalNexusTime.Round(time.Millisecond))
 	if s.HasRoundLatency {
 		fmt.Fprintf(&b, "- Median Nexus round latency: %s\n", s.MedianRoundLatency.Round(time.Millisecond))
 	} else {

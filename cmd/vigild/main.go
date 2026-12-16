@@ -48,6 +48,7 @@ func main() {
 
 	ticker := time.NewTicker(time.Duration(cfg.PollIntervalSeconds) * time.Second)
 	defer ticker.Stop()
+	var lastAttempt time.Time
 
 	for {
 		select {
@@ -57,8 +58,13 @@ func main() {
 		case <-ticker.C:
 			status := w.Check()
 			if status.Healthy {
+				lastAttempt = time.Time{}
 				continue
 			}
+			if time.Since(lastAttempt) < 60*time.Second {
+				continue // cooldown: do not spam Nexus every poll
+			}
+			lastAttempt = time.Now()
 			fmt.Printf("vigild: failure detected: %s\n", status.Reason)
 			incident := r.Start(status)
 

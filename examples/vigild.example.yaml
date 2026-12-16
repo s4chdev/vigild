@@ -1,6 +1,6 @@
 # vigild example config
 poll_interval_seconds: 5
-health_url: "http://localhost:8080/health"
+health_url: "http://127.0.0.1:18080/"
 dry_run: true
 
 targets:
@@ -15,8 +15,8 @@ targets:
 
 nexus:
   # Nexus Auto, open weights only. Fill from your Nexus setup.
-  endpoint: ""
-  model: "nexus-auto"
+  endpoint: "https://api.fireworks.ai/inference/v1/chat/completions"
+  model: "auto"
   api_key_env: "FIREWORKS_API_KEY"
 
 executor:

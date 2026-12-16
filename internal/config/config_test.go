@@ -22,7 +22,7 @@ func TestLoadExample(t *testing.T) {
 	if !cfg.RequireApproval || !cfg.DryRun {
 		t.Fatal("approval/dry-run defaults lost")
 	}
-	if cfg.HealthURL != "http://localhost:8080/health" {
+	if cfg.HealthURL != "http://127.0.0.1:18080/" {
 		t.Fatalf("health_url = %q", cfg.HealthURL)
 	}
 }

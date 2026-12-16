@@ -7,6 +7,7 @@ import (
 	"io"
 	"net/http"
 	"os"
+	"strings"
 	"time"
 
 	"github.com/s4chdev/vigild/internal/collector"
@@ -33,16 +34,24 @@ func New(cfg *config.Config) *Brain {
 
 const systemPrompt = `You are vigild, a self-healing VPS agent. Given failure evidence, respond with JSON only:
 {"diagnosis":"...","confidence":"high|medium|low","commands":["..."],"risks":["..."],"postmortem":"..."}
-Commands must be minimal, safe, and reversible. Prefer restart and restore-from-backup.
-Never suggest destructive commands. Explain risk per command.`
+Hard rules:
+- commands must be copied EXACTLY from the allowlist provided. No other commands.
+- No investigative commands (no ss, journalctl, systemctl status, curl). Evidence is already collected.
+- No placeholders like <unit-name>. Use the exact target names provided.
+- Prefer the smallest fix: start or restart the failed target, or restore its config backup.
+- One risk string per command, same order.`
 
 // Diagnose sends evidence to Nexus (open weights via Nexus Auto) and parses the plan.
 func (b *Brain) Diagnose(ev collector.Evidence) (*Plan, error) {
 	if b.cfg.NexusEndpoint == "" {
 		return nil, fmt.Errorf("nexus endpoint not configured")
 	}
-	prompt := fmt.Sprintf("Failure: %s\nService: %s\nExit state: %s\nLogs:\n%s",
-		ev.Reason, ev.Service, ev.ExitState, truncate(ev.Logs, 8000))
+	var targets []string
+	for _, tg := range b.cfg.Targets {
+		targets = append(targets, fmt.Sprintf("%s kind=%s container=%s service=%s", tg.Name, tg.Kind, tg.Container, tg.Service))
+	}
+	prompt := fmt.Sprintf("Failure: %s\nTargets: %s\nAllowlist (commands must match exactly): %s\nService: %s\nExit state: %s\nLogs:\n%s",
+		ev.Reason, strings.Join(targets, "; "), strings.Join(b.cfg.Allowlist, " | "), ev.Service, ev.ExitState, truncate(ev.Logs, 8000))
 
 	body, _ := json.Marshal(map[string]any{
 		"model": b.cfg.NexusModel,

@@ -17,9 +17,12 @@ type Evidence struct {
 	ExitState string
 }
 
-type Collector struct{ cfg *config.Config }
+type Collector struct {
+	cfg *config.Config
+	run func(string, ...string) string
+}
 
-func New(cfg *config.Config) *Collector { return &Collector{cfg: cfg} }
+func New(cfg *config.Config) *Collector { return &Collector{cfg: cfg, run: run} }
 
 // Collect grabs logs and service state for configured targets.
 // Commands are read-only.
@@ -29,11 +32,11 @@ func (c *Collector) Collect(status watcher.Status) Evidence {
 	for _, t := range c.cfg.Targets {
 		switch t.Kind {
 		case "docker":
-			logs = append(logs, run("docker", "logs", "--tail", "100", t.Container))
-			ev.ExitState = run("docker", "inspect", "-f", "{{.State.Status}} exit={{.State.ExitCode}}", t.Container)
+			logs = append(logs, c.run("docker", "logs", "--tail", "100", t.Container))
+			ev.ExitState = c.run("docker", "inspect", "-f", "{{.State.Status}} exit={{.State.ExitCode}}", t.Container)
 		case "nginx", "systemd":
-			logs = append(logs, run("journalctl", "-u", t.Service, "-n", "100", "--no-pager"))
-			ev.Service = run("systemctl", "status", t.Service, "--no-pager")
+			logs = append(logs, c.run("journalctl", "-u", t.Service, "-n", "100", "--no-pager"))
+			ev.Service = c.run("systemctl", "status", t.Service, "--no-pager")
 		}
 	}
 	ev.Logs = strings.Join(logs, "\n")

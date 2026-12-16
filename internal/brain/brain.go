@@ -16,11 +16,12 @@ import (
 
 // Plan is the structured diagnosis and fix plan returned by Nexus.
 type Plan struct {
-	Diagnosis  string   `json:"diagnosis"`
-	Confidence string   `json:"confidence"`
-	Commands   []string `json:"commands"`
-	Risks      []string `json:"risks"`
-	Postmortem string   `json:"postmortem"`
+	Diagnosis   string   `json:"diagnosis"`
+	Confidence  string   `json:"confidence"`
+	Commands    []string `json:"commands"`
+	Risks       []string `json:"risks"`
+	Postmortem  string   `json:"postmortem"`
+	ServedModel string   `json:"-"`
 }
 
 type Brain struct {
@@ -81,7 +82,12 @@ func (b *Brain) Diagnose(ev collector.Evidence) (*Plan, error) {
 	if resp.StatusCode != http.StatusOK {
 		return nil, fmt.Errorf("nexus returned %d: %s", resp.StatusCode, truncate(string(data), 500))
 	}
+	return parsePlan(data)
+}
+
+func parsePlan(data []byte) (*Plan, error) {
 	var chat struct {
+		Model   string `json:"model"`
 		Choices []struct {
 			Message struct {
 				Content string `json:"content"`
@@ -98,6 +104,7 @@ func (b *Brain) Diagnose(ev collector.Evidence) (*Plan, error) {
 	if err := json.Unmarshal([]byte(chat.Choices[0].Message.Content), &plan); err != nil {
 		return nil, fmt.Errorf("parse plan: %w", err)
 	}
+	plan.ServedModel = chat.Model
 	return &plan, nil
 }
 

@@ -22,6 +22,14 @@ type Incident struct {
 	Results   []executor.Result
 	Recovered bool
 	Err       error
+
+	verifiedAt time.Time
+	timeline   []event
+}
+
+type event struct {
+	at          time.Time
+	description string
 }
 
 type Reporter struct{ cfg *config.Config }
@@ -32,23 +40,60 @@ func (r *Reporter) Start(status watcher.Status) *Incident {
 	return &Incident{StartedAt: status.At, Reason: status.Reason}
 }
 
-func (i *Incident) AddEvidence(ev collector.Evidence) { i.Evidence = ev }
-func (i *Incident) AddPlan(p *brain.Plan)             { i.Plan = p }
-func (i *Incident) AddResults(res []executor.Result)  { i.Results = res }
-func (i *Incident) Finish(recovered bool)             { i.Recovered = recovered }
-func (i *Incident) Fail(err error)                    { i.Err = err }
+func (i *Incident) AddEvidence(ev collector.Evidence) {
+	i.Evidence = ev
+	i.timeline = append(i.timeline, event{time.Now(), "Evidence collected"})
+}
+
+func (i *Incident) AddPlan(p *brain.Plan) {
+	i.Plan = p
+	i.timeline = append(i.timeline, event{time.Now(), "Nexus diagnosis and fix plan received"})
+}
+
+func (i *Incident) AddResults(res []executor.Result) {
+	i.Results = res
+	i.timeline = append(i.timeline, event{time.Now(), "Fix plan processed"})
+}
+
+func (i *Incident) Finish(recovered bool) {
+	i.Recovered = recovered
+	i.verifiedAt = time.Now()
+	description := "Recovery not verified"
+	if recovered {
+		description = "Recovery verified"
+	}
+	i.timeline = append(i.timeline, event{i.verifiedAt, description})
+}
+
+func (i *Incident) Fail(err error) {
+	i.Err = err
+	i.timeline = append(i.timeline, event{time.Now(), "Diagnosis failed"})
+}
 
 // Save writes the incident timeline as markdown and returns its path.
 func (r *Reporter) Save(i *Incident) string {
 	var b strings.Builder
 	fmt.Fprintf(&b, "# Incident %s\n\n", i.StartedAt.Format(time.RFC3339))
-	fmt.Fprintf(&b, "- Detected: %s\n- Reason: %s\n- Recovered: %v\n\n",
-		i.StartedAt.Format("15:04:05"), i.Reason, i.Recovered)
+	fmt.Fprintf(&b, "- Detected: %s\n- Reason: %s\n- Recovered: %v\n",
+		i.StartedAt.Format(time.RFC3339Nano), i.Reason, i.Recovered)
+	if i.Recovered && !i.verifiedAt.IsZero() {
+		fmt.Fprintf(&b, "- Detection to recovery: %s\n", i.verifiedAt.Sub(i.StartedAt).Round(time.Millisecond))
+	}
+	fmt.Fprintf(&b, "\n## Timeline\n\n- %s — Failure detected\n", i.StartedAt.Format(time.RFC3339Nano))
+	for _, event := range i.timeline {
+		fmt.Fprintf(&b, "- %s — %s\n", event.at.Format(time.RFC3339Nano), event.description)
+	}
+	b.WriteString("\n")
 	if i.Err != nil {
 		fmt.Fprintf(&b, "## Error\n\n%v\n", i.Err)
 	}
 	if i.Plan != nil {
 		fmt.Fprintf(&b, "## Diagnosis\n\n%s (confidence: %s)\n\n", i.Plan.Diagnosis, i.Plan.Confidence)
+		model := i.Plan.ServedModel
+		if model == "" {
+			model = "unavailable"
+		}
+		fmt.Fprintf(&b, "- Nexus served model: %s\n\n", model)
 		b.WriteString("## Actions\n\n")
 		for _, res := range i.Results {
 			fmt.Fprintf(&b, "- `%s`", res.Command)

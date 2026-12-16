@@ -24,6 +24,9 @@ nexus:
   api_key_env: "FIREWORKS_API_KEY"
 
 executor:
+  # Approval is always on: the loader rejects `require_approval: false`.
+  # Kept here only so a false value fails loudly instead of silently
+  # enabling auto-execution on a shared machine.
   require_approval: true
   # Narrow allowlist: demo container only, exact match.
   # Shared machine: never allow generic restarts, host systemctl, or

@@ -8,6 +8,7 @@ import (
 	"log"
 	"os"
 	"os/signal"
+	"strings"
 	"syscall"
 	"time"
 
@@ -21,12 +22,14 @@ import (
 )
 
 type agent struct {
-	check    func() watcher.Status
-	collect  func(watcher.Status) collector.Evidence
-	diagnose func(collector.Evidence) (*brain.Plan, error)
-	execute  func(*brain.Plan) []executor.Result
-	verify   func() bool
-	reporter *report.Reporter
+	check         func() watcher.Status
+	collect       func(watcher.Status) collector.Evidence
+	probe         func(id string) string
+	investigate   func(collector.Evidence, brain.ProbeRunner) (*brain.Investigation, error)
+	reinvestigate func(collector.Evidence, brain.Prior, brain.ProbeRunner) (*brain.Investigation, error)
+	execute       func(*brain.Plan) []executor.Result
+	verify        func() bool
+	reporter      *report.Reporter
 }
 
 func main() {
@@ -41,13 +44,17 @@ func main() {
 	}
 	cfg.DryRun = cfg.DryRun || *dryRun || *once
 
+	b := brain.New(cfg)
+	col := collector.New(cfg)
 	a := agent{
-		check:    watcher.New(cfg).Check,
-		collect:  collector.New(cfg).Collect,
-		diagnose: brain.New(cfg).Diagnose,
-		execute:  executor.New(cfg).Execute,
-		verify:   verifier.New(cfg).Verify,
-		reporter: report.New(cfg),
+		check:         watcher.New(cfg).Check,
+		collect:       col.Collect,
+		probe:         col.Probe,
+		investigate:   b.Investigate,
+		reinvestigate: b.Reinvestigate,
+		execute:       executor.New(cfg).Execute,
+		verify:        verifier.New(cfg).Verify,
+		reporter:      report.New(cfg),
 	}
 
 	stop := make(chan os.Signal, 1)
@@ -101,6 +108,10 @@ func (a agent) run(once bool, interval time.Duration, stop <-chan os.Signal) err
 	}
 }
 
+// handleFailure runs one full incident: collect evidence, let Nexus
+// investigate (it may request extra read-only evidence probes), execute
+// the approved plan, verify recovery, and — exactly once — reinvestigate
+// with fresh evidence and a different fix if recovery failed.
 func (a agent) handleFailure(status watcher.Status, previewOnly bool) error {
 	fmt.Printf("vigild: failure detected: %s\n", status.Reason)
 	incident := a.reporter.Start(status)
@@ -108,25 +119,71 @@ func (a agent) handleFailure(status watcher.Status, previewOnly bool) error {
 	evidence := a.collect(status)
 	incident.AddEvidence(evidence)
 
-	plan, err := a.diagnose(evidence)
+	inv, err := a.investigate(evidence, a.probe)
 	if err != nil {
 		incident.Fail(err)
-		a.reporter.Save(incident)
+		a.saveReport(incident)
 		return fmt.Errorf("diagnose: %w", err)
 	}
-	incident.AddPlan(plan)
-	fmt.Printf("vigild: diagnosis: %s\n", plan.Diagnosis)
+	incident.AddInvestigation(inv)
+	fmt.Printf("vigild: diagnosis: %s (confidence: %s)\n", inv.Plan.Diagnosis, inv.Plan.Confidence)
 
-	incident.AddResults(a.execute(plan))
+	incident.AddResults(a.execute(inv.Plan))
 	if previewOnly {
-		path := a.reporter.Save(incident)
-		fmt.Printf("vigild: plan preview report=%s\n", path)
+		a.saveReport(incident)
 		return nil
 	}
 
+	if a.verify() {
+		incident.Finish(true)
+		fmt.Println("vigild: recovered=true")
+		a.saveReport(incident)
+		return nil
+	}
+
+	// Recovery failed: one bounded reinvestigation, never a loop.
+	fmt.Println("vigild: recovery not verified; reinvestigating with fresh evidence")
+	fresh := a.collect(a.check())
+	prior := brain.Prior{Diagnosis: inv.Plan.Diagnosis, Actions: priorActions(incident.Results)}
+	reinv, err := a.reinvestigate(fresh, prior, a.probe)
+	if err != nil {
+		incident.Finish(false)
+		a.saveReport(incident)
+		return fmt.Errorf("reinvestigate: %w", err)
+	}
+	incident.AddReinvestigation(reinv)
+	fmt.Printf("vigild: retry diagnosis: %s\n", reinv.Plan.Diagnosis)
+	incident.AddRetryResults(a.execute(reinv.Plan))
+
 	recovered := a.verify()
 	incident.Finish(recovered)
-	path := a.reporter.Save(incident)
-	fmt.Printf("vigild: recovered=%v report=%s\n", recovered, path)
+	fmt.Printf("vigild: recovered=%v\n", recovered)
+	a.saveReport(incident)
 	return nil
+}
+
+func (a agent) saveReport(i *report.Incident) {
+	path, err := a.reporter.Save(i)
+	if err != nil {
+		// A failed report must not hide the incident itself, but it
+		// must be visible, not silently dropped.
+		log.Printf("vigild: save incident report: %v", err)
+		return
+	}
+	fmt.Printf("vigild: report=%s\n", path)
+}
+
+func priorActions(results []executor.Result) []brain.PriorAction {
+	var actions []brain.PriorAction
+	for _, r := range results {
+		outcome := strings.TrimSpace(r.Output + " " + r.Err)
+		if r.Skipped != "" {
+			outcome = "skipped: " + r.Skipped
+		}
+		if len(outcome) > 300 {
+			outcome = outcome[:300]
+		}
+		actions = append(actions, brain.PriorAction{Command: r.Command, Outcome: outcome})
+	}
+	return actions
 }

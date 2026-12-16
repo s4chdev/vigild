@@ -23,8 +23,18 @@ type Incident struct {
 	Recovered bool
 	Err       error
 
+	// Investigation records the multi-round Nexus diagnosis; Retry is
+	// set when recovery failed once and Nexus reinvestigated.
+	Investigation *brain.Investigation
+	Retry         *retry
+
 	verifiedAt time.Time
 	timeline   []event
+}
+
+type retry struct {
+	Investigation *brain.Investigation
+	Results       []executor.Result
 }
 
 type event struct {
@@ -45,14 +55,44 @@ func (i *Incident) AddEvidence(ev collector.Evidence) {
 	i.timeline = append(i.timeline, event{time.Now(), "Evidence collected"})
 }
 
-func (i *Incident) AddPlan(p *brain.Plan) {
-	i.Plan = p
-	i.timeline = append(i.timeline, event{time.Now(), "Nexus diagnosis and fix plan received"})
+func (i *Incident) AddInvestigation(inv *brain.Investigation) {
+	i.Investigation = inv
+	if inv != nil && inv.Plan != nil {
+		i.Plan = inv.Plan
+	}
+	var rounds []brain.Round
+	if inv != nil {
+		rounds = inv.Rounds
+	}
+	requests := 0
+	for _, r := range rounds {
+		if r.Kind == "evidence" {
+			requests++
+		}
+	}
+	description := fmt.Sprintf("Nexus investigation finished (%d call(s), %d evidence request(s))",
+		len(rounds), requests)
+	i.timeline = append(i.timeline, event{time.Now(), description})
+}
+
+// AddReinvestigation records the second diagnosis after a failed
+// remediation, before the retry plan runs.
+func (i *Incident) AddReinvestigation(inv *brain.Investigation) {
+	i.Retry = &retry{Investigation: inv}
+	i.timeline = append(i.timeline, event{time.Now(), "Recovery failed; Nexus reinvestigated with fresh evidence"})
 }
 
 func (i *Incident) AddResults(res []executor.Result) {
 	i.Results = res
 	i.timeline = append(i.timeline, event{time.Now(), "Fix plan processed"})
+}
+
+func (i *Incident) AddRetryResults(res []executor.Result) {
+	if i.Retry == nil {
+		i.Retry = &retry{}
+	}
+	i.Retry.Results = res
+	i.timeline = append(i.timeline, event{time.Now(), "Retry fix plan processed"})
 }
 
 func (i *Incident) Finish(recovered bool) {
@@ -70,8 +110,22 @@ func (i *Incident) Fail(err error) {
 	i.timeline = append(i.timeline, event{time.Now(), "Diagnosis failed"})
 }
 
+func investigationRounds(i *Incident) []brain.Round {
+	if i.Investigation == nil {
+		return nil
+	}
+	rounds := i.Investigation.Rounds
+	if i.Retry != nil && i.Retry.Investigation != nil {
+		rounds = append(append([]brain.Round{}, rounds...), i.Retry.Investigation.Rounds...)
+	}
+	return rounds
+}
+
 // Save writes the incident timeline as markdown and returns its path.
-func (r *Reporter) Save(i *Incident) string {
+// A failure to create the directory or write the file is returned, not
+// swallowed: an incident report that silently vanished is worse than an
+// error the operator can see.
+func (r *Reporter) Save(i *Incident) (string, error) {
 	var b strings.Builder
 	fmt.Fprintf(&b, "# Incident %s\n\n", i.StartedAt.Format(time.RFC3339))
 	fmt.Fprintf(&b, "- Detected: %s\n- Reason: %s\n- Recovered: %v\n",
@@ -87,31 +141,78 @@ func (r *Reporter) Save(i *Incident) string {
 	if i.Err != nil {
 		fmt.Fprintf(&b, "## Error\n\n%v\n", i.Err)
 	}
+	writeRounds(&b, investigationRounds(i))
 	if i.Plan != nil {
-		fmt.Fprintf(&b, "## Diagnosis\n\n%s (confidence: %s)\n\n", i.Plan.Diagnosis, i.Plan.Confidence)
-		model := i.Plan.ServedModel
-		if model == "" {
-			model = "unavailable"
-		}
-		fmt.Fprintf(&b, "- Nexus served model: %s\n\n", model)
-		b.WriteString("## Actions\n\n")
-		for _, res := range i.Results {
-			fmt.Fprintf(&b, "- `%s`", res.Command)
-			if res.Skipped != "" {
-				fmt.Fprintf(&b, " (skipped: %s)", res.Skipped)
-			}
-			if res.Err != "" {
-				fmt.Fprintf(&b, " (error: %s)", res.Err)
-			}
-			b.WriteString("\n")
-		}
-		fmt.Fprintf(&b, "\n## Postmortem draft\n\n%s\n", i.Plan.Postmortem)
+		writePlan(&b, i.Plan, i.Results)
+	}
+	if i.Retry != nil && i.Retry.Investigation != nil && i.Retry.Investigation.Plan != nil {
+		b.WriteString("\n## Retry after failed recovery\n\n")
+		writePlan(&b, i.Retry.Investigation.Plan, i.Retry.Results)
 	}
 	fmt.Fprintf(&b, "\n## Evidence\n\n```\n%s\n```\n", i.Evidence.Logs)
 
-	_ = os.MkdirAll(r.cfg.ReportDir, 0o755)
+	if err := os.MkdirAll(r.cfg.ReportDir, 0o755); err != nil {
+		return "", fmt.Errorf("create report dir %s: %w", r.cfg.ReportDir, err)
+	}
 	path := filepath.Join(r.cfg.ReportDir,
 		"incident-"+i.StartedAt.Format("20060102-150405")+".md")
-	_ = os.WriteFile(path, []byte(b.String()), 0o644)
-	return path
+	if err := os.WriteFile(path, []byte(b.String()), 0o644); err != nil {
+		return path, fmt.Errorf("write incident report %s: %w", path, err)
+	}
+	return path, nil
+}
+
+func writePlan(b *strings.Builder, plan *brain.Plan, results []executor.Result) {
+	fmt.Fprintf(b, "## Diagnosis\n\n%s (confidence: %s)\n\n", plan.Diagnosis, plan.Confidence)
+	model := plan.ServedModel
+	if model == "" {
+		model = "unavailable"
+	}
+	fmt.Fprintf(b, "- Nexus served model: %s\n", model)
+	if len(plan.Hypotheses) > 0 {
+		b.WriteString("\n### Root causes considered\n\n")
+		for n, h := range plan.Hypotheses {
+			fmt.Fprintf(b, "%d. %s\n", n+1, h)
+		}
+	}
+	b.WriteString("\n## Actions\n\n")
+	for _, res := range results {
+		fmt.Fprintf(b, "- `%s`", res.Command)
+		if res.Skipped != "" {
+			fmt.Fprintf(b, " (skipped: %s)", res.Skipped)
+		}
+		if res.Err != "" {
+			fmt.Fprintf(b, " (error: %s)", res.Err)
+		}
+		b.WriteString("\n")
+	}
+	fmt.Fprintf(b, "\n## Postmortem draft\n\n%s\n", plan.Postmortem)
+}
+
+// writeRounds records every Nexus call with the model that served it and
+// its latency: the evidence that this loop actually ran on fast open
+// models, not just that one did.
+func writeRounds(b *strings.Builder, rounds []brain.Round) {
+	if len(rounds) == 0 {
+		return
+	}
+	b.WriteString("\n## Nexus rounds\n\n")
+	var total time.Duration
+	for n, r := range rounds {
+		model := r.ServedModel
+		if model == "" {
+			model = "unavailable"
+		}
+		desc := "final plan"
+		if r.Kind == "evidence" {
+			desc = "evidence request: " + strings.Join(r.Requested, ", ")
+			if r.Hypothesis != "" {
+				desc += " — hypothesis: " + r.Hypothesis
+			}
+		}
+		fmt.Fprintf(b, "- Round %d: %s — served model %s, latency %s\n",
+			n+1, desc, model, r.Latency.Round(time.Millisecond))
+		total += r.Latency
+	}
+	fmt.Fprintf(b, "\n- Total Nexus time: %s across %d call(s)\n", total.Round(time.Millisecond), len(rounds))
 }

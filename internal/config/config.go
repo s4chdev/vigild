@@ -16,7 +16,6 @@ type Config struct {
 	NexusEndpoint       string
 	NexusModel          string
 	NexusAPIKeyEnv      string
-	RequireApproval     bool
 	Allowlist           []string
 	ReportDir           string
 }
@@ -42,6 +41,8 @@ type fileConfig struct {
 		APIKeyEnv string `yaml:"api_key_env"`
 	} `yaml:"nexus"`
 	Executor struct {
+		// Parsed only to reject `false` with a clear message: approval is
+		// structurally mandatory (see SAFETY.md). There is no toggle.
 		RequireApproval *bool    `yaml:"require_approval"`
 		Allowlist       []string `yaml:"allowlist"`
 	} `yaml:"executor"`
@@ -64,7 +65,6 @@ func Load(path string) (*Config, error) {
 		HealthURL:           "http://localhost:8080/health",
 		NexusModel:          "nexus-auto",
 		NexusAPIKeyEnv:      "FIREWORKS_API_KEY",
-		RequireApproval:     true,
 		ReportDir:           "./incidents",
 		Targets:             fc.Targets,
 		Allowlist:           fc.Executor.Allowlist,
@@ -83,8 +83,8 @@ func Load(path string) (*Config, error) {
 	if fc.Nexus.APIKeyEnv != "" {
 		cfg.NexusAPIKeyEnv = fc.Nexus.APIKeyEnv
 	}
-	if fc.Executor.RequireApproval != nil {
-		cfg.RequireApproval = *fc.Executor.RequireApproval
+	if fc.Executor.RequireApproval != nil && !*fc.Executor.RequireApproval {
+		return nil, fmt.Errorf("executor.require_approval: approval is always required and cannot be disabled (see SAFETY.md)")
 	}
 	if fc.Report.Dir != "" {
 		cfg.ReportDir = fc.Report.Dir

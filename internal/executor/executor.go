@@ -39,12 +39,25 @@ func New(cfg *config.Config) *Executor {
 
 // Execute runs allowlisted commands from the plan, after approval.
 // Anything not on the allowlist is blocked and explained.
+//
+// The plan is a sequence, not a menu. If a command fails, is rejected,
+// or is blocked, every later command is aborted: it was conditioned on
+// this one succeeding, and running it can make things worse. A failed
+// `nginx -t` must never be followed by a reload. Only dry-run steps
+// abort nothing, because nothing ran.
 func (e *Executor) Execute(plan *brain.Plan) []Result {
 	var results []Result
+	var aborted string
 	for i, cmd := range plan.Commands {
+		if aborted != "" {
+			results = append(results, Result{Command: cmd, Skipped: "aborted: " + aborted})
+			fmt.Printf("vigild: ABORTED (%s): %s\n", aborted, cmd)
+			continue
+		}
 		if !e.allowed(cmd) {
 			results = append(results, Result{Command: cmd, Skipped: "blocked: not on allowlist"})
 			fmt.Printf("vigild: BLOCKED (not allowlisted): %s\n", cmd)
+			aborted = "previous command blocked (not on allowlist)"
 			continue
 		}
 		if e.cfg.DryRun {
@@ -52,8 +65,9 @@ func (e *Executor) Execute(plan *brain.Plan) []Result {
 			fmt.Printf("vigild: dry-run, would run: %s\n", cmd)
 			continue
 		}
-		if e.cfg.RequireApproval && !e.approve(cmd, riskAt(plan, i)) {
+		if !e.approve(cmd, riskAt(plan, i)) {
 			results = append(results, Result{Command: cmd, Skipped: "not approved"})
+			aborted = "previous command not approved"
 			continue
 		}
 		parts := strings.Fields(cmd)
@@ -61,6 +75,7 @@ func (e *Executor) Execute(plan *brain.Plan) []Result {
 		r := Result{Command: cmd, Output: string(out)}
 		if err != nil {
 			r.Err = err.Error()
+			aborted = fmt.Sprintf("previous command failed: %s", cmd)
 		}
 		results = append(results, r)
 	}

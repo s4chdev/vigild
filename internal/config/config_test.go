@@ -1,6 +1,9 @@
 package config
 
 import (
+	"fmt"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 )
@@ -35,10 +38,36 @@ func TestLoadExample(t *testing.T) {
 			t.Fatalf("allowlist entry touches host systemd: %q", cmd)
 		}
 	}
-	if !cfg.RequireApproval || !cfg.DryRun {
-		t.Fatal("approval/dry-run defaults lost")
+	if !cfg.DryRun {
+		t.Fatal("dry-run default lost")
 	}
 	if cfg.HealthURL != "http://127.0.0.1:18080/" {
 		t.Fatalf("health_url = %q", cfg.HealthURL)
+	}
+}
+
+func TestLoadRejectsDisabledApproval(t *testing.T) {
+	const base = `
+health_url: "http://127.0.0.1:18080/"
+executor:
+  require_approval: %s
+  allowlist: ["docker start vigild-demo-app"]
+`
+	path := filepath.Join(t.TempDir(), "vigild.yaml")
+
+	// Approval is structural: the README and SAFETY.md promise there is
+	// no auto-execute mode, so `false` must fail the load, not weaken it.
+	if err := os.WriteFile(path, []byte(fmt.Sprintf(base, "false")), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := Load(path); err == nil {
+		t.Fatal("Load() accepted require_approval: false, want rejection")
+	}
+
+	if err := os.WriteFile(path, []byte(fmt.Sprintf(base, "true")), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := Load(path); err != nil {
+		t.Fatalf("Load() with require_approval: true = %v, want accepted", err)
 	}
 }

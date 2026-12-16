@@ -20,11 +20,14 @@ vigild automates that loop, with a human approving every command.
 
 ```text
 Watcher --failure--> Collector --evidence--> Brain (Nexus Auto)
-   ^                                              |
-   |                                              v
+   ^                    |    ^                  |  |
+   |                    |    +-- probes <------+  |  (up to 2 extra evidence rounds)
+   |                    v                        v
+   |              fresh evidence <--------- reinvestigation (once, if recovery fails)
+   |                                            |
 Verifier <--recovered?-- Executor <--approved plan (allowlist only)
    |
-   +--> Report (incident timeline, duration, served model, postmortem)
+   +--> Report (timeline, Nexus rounds + latency, served model, postmortem)
 ```
 
 1. **Watcher** (`internal/watcher`) polls the HTTP health endpoint and, for
@@ -33,23 +36,33 @@ Verifier <--recovered?-- Executor <--approved plan (allowlist only)
    old config keeps serving and HTTP stays 200, so HTTP alone would miss it.
 2. **Collector** (`internal/collector`) grabs read-only evidence on failure:
    container logs, exit state, service status, and the `nginx -t` output for
-   bad-config breaks.
-3. **Brain** (`internal/brain`) sends evidence, target names, and the exact
-   allowlist to Nexus and gets back structured JSON: diagnosis, confidence,
-   commands, per-command risks, and a postmortem draft. Commands must be
-   copied exactly from the allowlist. No investigative commands, no
-   placeholders. For an Nginx config failure the plan is restore backup,
-   test config, reload, in that order.
+   bad-config breaks. It also exposes a fixed set of read-only **probes**
+   (deeper logs, container state, nginx test, disk, memory, load) that the
+   brain may request during an investigation. Probes are hardcoded: the
+   model picks from a list by id, it can never invent a command.
+3. **Brain** (`internal/brain`) runs an **iterative investigation**, not a
+   single call: it sends the evidence, targets, and the exact allowlist to
+   Nexus, and the model may request additional probes (up to 2 rounds,
+   stating a working hypothesis each time) before it must return structured
+   JSON: ranked root-cause hypotheses, diagnosis, confidence, commands,
+   per-command risks, and a postmortem draft. Commands must be copied
+   exactly from the allowlist. If recovery later fails, vigild
+   **reinvestigates once** with fresh evidence plus what was already tried,
+   so the model does not repeat a fix that failed.
 4. **Executor** (`internal/executor`) runs only literal allowlist matches,
-   only after explicit approval per command. A prefix trick such as
-   `docker restart vigild-demo-app-evil` is blocked. Dry-run mode shows the
-   plan and executes nothing.
+   only after explicit approval per command — approval is structural, there
+   is no config that turns it off. A prefix trick such as
+   `docker restart vigild-demo-app-evil` is blocked. The plan is a
+   sequence: if a command fails, is rejected, or is blocked, every later
+   command is aborted, so a failed config test can never be followed by a
+   reload. Dry-run mode shows the plan and executes nothing.
 5. **Verifier** (`internal/verifier`) re-checks full health, HTTP plus the
    in-container config test, for up to 30 seconds after a fix.
 6. **Report** (`internal/report`) writes an incident markdown file with a
-   timestamped timeline, detection-to-recovery duration when recovery is
-   verified, the model Nexus actually served, actions taken or skipped, and
-   the evidence.
+   timestamped timeline, every Nexus round with the model that served it
+   and its latency, detection-to-recovery duration when recovery is
+   verified, ranked root causes, actions taken/skipped/aborted, any retry
+   after failed recovery, and the evidence.
 
 A 60 second cooldown between diagnosis attempts stops the loop from
 spamming Nexus on every poll while a service stays down.
@@ -71,24 +84,36 @@ touch them. See [SAFETY.md](SAFETY.md) for the full rules. In short:
   container. Anything else is blocked and explained, never executed. A
   config test guards this: every allowlist entry must name the demo
   container and none may contain `systemctl`.
-- **Approval always on.** No auto-execute mode. Each command needs a `y`.
+- **Approval always on.** No auto-execute mode, and the config loader
+  rejects `require_approval: false` instead of honouring it. Each command
+  needs a `y`, and rejecting a step aborts the rest of the plan.
+- **Fail closed.** If an approved command fails or is blocked, every later
+  command in the plan is aborted. A failed `nginx -t` is never followed by
+  a reload.
 - **Dry-run first** on any new machine or config change.
 - **Secrets stay out.** The Fireworks key comes from the environment only.
-  Local config, the built binary, and incident reports are gitignored,
-  because reports contain evidence logs from the machine.
+  Evidence, probe output, and prior command output are scrubbed for
+  common secret shapes (bearer tokens, provider keys, JWTs, URL
+  credentials, `password=`/`token=` assignments) before anything is sent
+  to Nexus. Local config, the built binary, and incident reports are
+  gitignored, because reports contain raw evidence logs from the machine.
 
 ## How Nexus is used
 
 Two ways, both on Nexus Auto with open weights only:
 
-- **Runtime diagnosis.** vigild calls the Fireworks chat completions
+- **Runtime investigation.** vigild calls the Fireworks chat completions
   endpoint (`https://api.fireworks.ai/inference/v1/chat/completions`) with
   model `auto`. With only a Fireworks key, Auto stays on Fireworks-hosted
-  open models. The response names the model that served the turn, and
-  vigild records that served model in every incident report, so Nexus use
-  is visible in the output, not just claimed. Ultra-fast open models suit
-  this loop: diagnosis is one fast structured call in the middle of a
-  detect, fix, verify cycle where latency is downtime.
+  open models. An incident is no longer one call: the brain runs an
+  iterative loop — diagnose, request missing evidence via read-only probes,
+  rank candidate root causes, produce a plan, and reinvestigate once if
+  recovery fails. That is up to 5 Nexus calls per incident, so inference
+  latency compounds directly into downtime. Every incident report records
+  each round's served model and latency plus the total Nexus time, so the
+  speed claim is measured in the output, not just asserted. Ultra-fast open
+  models are what make a multi-round investigation affordable inside a
+  detect, fix, verify cycle.
 - **Build agent.** vigild itself was built during build week with a coding
   agent connected through Nexus, which is also how the executor, collector,
   report, and `--once` work was tested and committed.
